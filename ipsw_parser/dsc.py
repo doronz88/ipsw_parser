@@ -36,8 +36,13 @@ def split_dsc(root: Path) -> list[Path]:
     :returns: The shared caches which were split.
     """
     split: list[Path] = []
+    seen: set[Path] = set()
     for directory in DSC_DIRECTORIES:
         for dsc in find_dsc(root / directory):
+            # /System/Cryptexes/OS is a symlink to the cryptex: the same cache is not split twice
+            if dsc.resolve() in seen:
+                continue
+            seen.add(dsc.resolve())
             logger.info(f"splitting DSC: {dsc}")
             try:
                 run("ipsw", "dyld", "split", dsc, "-o", root)

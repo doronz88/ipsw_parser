@@ -111,3 +111,12 @@ def test_device_support_layout_is_not_finalized_without_a_cache(
 
     assert commands == []
     assert not (device_support / ".finalized").exists()
+
+
+def test_split_dsc_splits_a_symlinked_cryptex_once(tmp_path: Path, commands: list[tuple[str, ...]]) -> None:
+    cache = _create(tmp_path, CRYPTEX_DSC)
+    (tmp_path / "System/Cryptexes").mkdir(parents=True)
+    (tmp_path / "System/Cryptexes/OS").symlink_to("../../private/preboot/Cryptexes/OS")
+
+    assert dsc.split_dsc(tmp_path) == [cache]
+    assert len(commands) == 1
