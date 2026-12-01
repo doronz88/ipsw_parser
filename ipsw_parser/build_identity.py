@@ -34,6 +34,22 @@ def extract_as(
         shutil.copyfileobj(source, target, length=chunk_size)
 
 
+def _copy_tree(src: Path, output: Path, max_reported: int = 20) -> None:
+    """Copy ``src`` into ``output``, reporting the entries which could not be copied."""
+    try:
+        shutil.copytree(src, output, symlinks=True, dirs_exist_ok=True)
+    except shutil.Error as e:
+        # An incomplete copy would otherwise go unnoticed. When overwriting a previous extraction,
+        # its symlinks and its files without write permissions are expected here.
+        # The reason ends with the absolute paths, e.g. "[Errno 13] Permission denied: '/path'"
+        failures = [
+            os.path.relpath(source, src) + ": " + str(reason).split(": '")[0] for source, _, reason in e.args[0]
+        ]
+        if len(failures) > max_reported:
+            failures[max_reported:] = [f"... and {len(failures) - max_reported} more"]
+        logger.warning("\n  ".join([f"{len(e.args[0])} entries were not copied into {output}:", *failures]))
+
+
 def _extract_dmg(dmg: Path, output: Path, sub_path: Optional[Path] = None, pem_db: Optional[str] = None) -> None:
     # darwin system statistically have problems cleaning up after detaching the mountpoint
     with TemporaryDirectory() as temp_dir_name:
@@ -60,12 +76,7 @@ def _extract_dmg(dmg: Path, output: Path, sub_path: Optional[Path] = None, pem_d
 
         run("hdiutil", "attach", "-mountpoint", mnt, dmg)
 
-        try:
-            src = mnt if sub_path is None else mnt / sub_path
-            shutil.copytree(src, output, symlinks=True, dirs_exist_ok=True)
-        except shutil.Error:
-            # when overwriting the same files, some of them don't contain write permissions
-            pass
+        _copy_tree(mnt if sub_path is None else mnt / sub_path, output)
 
         run("hdiutil", "detach", "-force", mnt)
 
