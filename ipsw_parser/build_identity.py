@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import shutil
@@ -75,6 +76,21 @@ def _decode_sandbox_profiles(kernel_output: Path, output: Path, profile_type: Op
         args += ["--type", profile_type]
 
     output.mkdir(exist_ok=True, parents=True)
+
+    # One process decoding every profile parses the kernelcache once, instead of once per profile
+    batch_args: list[Union[str, Path]] = ["sb", "dec", kernel_output, "--format", "json"]
+    if profile_type is not None:
+        batch_args += ["--type", profile_type]
+    try:
+        profiles = json.loads(run("ipsw", *batch_args))
+    except (ProcessExecutionError, ValueError) as e:
+        logger.warning(f"failed to decode the sandbox profiles at once, decoding them one by one: {e}")
+    else:
+        for profile in profiles:
+            # Not with_suffix(): see decode_worker
+            (output / f"{profile['name']}.sb").write_text(profile["sbpl"])
+        return
+
     profile_names = run("ipsw", *args).splitlines()
 
     def decode_worker(profile_name: str) -> None:
