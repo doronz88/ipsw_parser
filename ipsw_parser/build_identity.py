@@ -255,43 +255,40 @@ class BuildIdentity(UserDict[str, Any]):
         logger.info(f"extracting into: {output}")
 
         build_identity = self.build_manifest.build_identities[0]
+        archive = self.build_manifest.ipsw.archive
 
-        logger.info(f"extracting OS into: {output}")
-        with TemporaryDirectory() as temp_dir:
-            os_dmg = Path(temp_dir) / "os.dmg"
-            os_component_path = build_identity.get_component_path("OS")
-            extract_as(self.build_manifest.ipsw.archive, os_component_path, os_dmg)
-            _extract_dmg(os_dmg, output, pem_db=pem_db)
-
-        kernel_output = _extract_kernelcache(self, output / "System/Library/Caches/com.apple.kernelcaches")
-        sandbox_profiles = output / "sandbox/profiles"
-
-        try:
-            _decode_sandbox_profiles(kernel_output, sandbox_profiles)
-        except ProcessExecutionError as e:
-            logger.error("Failed to extract sandbox profiles: %s", e)
-        try:
-            _decode_sandbox_profiles(kernel_output, sandbox_profiles / "protobox", profile_type="protobox")
-        except (ProcessExecutionError, FileNotFoundError, OSError) as e:
-            logger.error("Failed to extract sandbox profiles: %s", e)
-
-        for cryptex in ("App", "OS"):
-            name = {
-                "App": "Cryptex1,AppOS",
-                "OS": "Cryptex1,SystemOS",
-            }[cryptex]
-
-            if not build_identity.has_component(name):
-                continue
-
-            cryptex_path = output / "private/preboot/Cryptexes" / cryptex
-            cryptex_path.mkdir(parents=True, exist_ok=True)
-
-            logger.info(f"extracting {name} into: {cryptex_path}")
+        def extract_image(name: str, image_output: Path) -> None:
+            image_output.mkdir(parents=True, exist_ok=True)
+            logger.info(f"extracting {name} into: {image_output}")
             with TemporaryDirectory() as temp_dir:
-                temp_component = (Path(temp_dir) / name).with_suffix(".dmg")
-                component_path = build_identity.get_component_path(name)
-                extract_as(self.build_manifest.ipsw.archive, component_path, temp_component)
-                _extract_dmg(temp_component, cryptex_path, pem_db=pem_db)
+                dmg = Path(temp_dir) / f"{name}.dmg"
+                extract_as(archive, build_identity.get_component_path(name), dmg)
+                _extract_dmg(dmg, image_output, pem_db=pem_db)
 
-        split_dsc(output)
+        def extract_sandbox_profiles() -> None:
+            kernel_output = _extract_kernelcache(self, output / "System/Library/Caches/com.apple.kernelcaches")
+            sandbox_profiles = output / "sandbox/profiles"
+            logger.info(f"decoding sandbox profiles into: {sandbox_profiles}")
+            try:
+                _decode_sandbox_profiles(kernel_output, sandbox_profiles)
+            except ProcessExecutionError as e:
+                logger.error("Failed to extract sandbox profiles: %s", e)
+            try:
+                _decode_sandbox_profiles(kernel_output, sandbox_profiles / "protobox", profile_type="protobox")
+            except (ProcessExecutionError, FileNotFoundError, OSError) as e:
+                logger.error("Failed to extract sandbox profiles: %s", e)
+
+        images = {"OS": output}
+        for cryptex, name in (("App", "Cryptex1,AppOS"), ("OS", "Cryptex1,SystemOS")):
+            if build_identity.has_component(name):
+                images[name] = output / "private/preboot/Cryptexes" / cryptex
+
+        # The images and the kernelcache don't depend on each other, and each of them is mostly
+        # waiting for an external tool
+        with ThreadPoolExecutor() as executor:
+            sandbox = executor.submit(extract_sandbox_profiles)
+            for future in [executor.submit(extract_image, name, path) for name, path in images.items()]:
+                future.result()
+            # The shared caches are all there once the images are, while the profiles may still be decoding
+            split_dsc(output)
+            sandbox.result()
