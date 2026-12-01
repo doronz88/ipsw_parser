@@ -1,7 +1,9 @@
 import logging
 import plistlib
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 
 from ipsw_parser.process import ProcessExecutionError, run
 
@@ -25,9 +27,10 @@ def find_dsc(directory: Path) -> list[Path]:
     return sorted(file for file in directory.glob(DSC_NAME_PATTERN) if "." not in file.name and file.is_file())
 
 
-def split_dsc(root: Path) -> list[Path]:
+def split_dsc(root: Path, directories: Sequence[str] = DSC_DIRECTORIES, output: Optional[Path] = None) -> list[Path]:
     """
-    Split dyld shared caches found under ``root`` into their images.
+    Split dyld shared caches found in ``directories`` of ``root`` into their images, under ``output``
+    (``root`` by default).
 
     ``ipsw dyld split`` does it using Xcode's own extractor, which refuses a cache whose code
     signature does not match (a patched one, for instance). Such a cache is extracted using
@@ -35,9 +38,10 @@ def split_dsc(root: Path) -> list[Path]:
 
     :returns: The shared caches which were split.
     """
+    output = root if output is None else output
     split: list[Path] = []
     seen: set[Path] = set()
-    for directory in DSC_DIRECTORIES:
+    for directory in directories:
         for dsc in find_dsc(root / directory):
             # /System/Cryptexes/OS is a symlink to the cryptex: the same cache is not split twice
             if dsc.resolve() in seen:
@@ -45,10 +49,10 @@ def split_dsc(root: Path) -> list[Path]:
             seen.add(dsc.resolve())
             logger.info(f"splitting DSC: {dsc}")
             try:
-                run("ipsw", "dyld", "split", dsc, "-o", root)
+                run("ipsw", "dyld", "split", dsc, "-o", output)
             except ProcessExecutionError as e:
                 logger.warning(f"`ipsw dyld split` failed, extracting the images of {dsc} instead: {e}")
-                run("ipsw", "dyld", "extract", dsc, "--all", "--output", root)
+                run("ipsw", "dyld", "extract", dsc, "--all", "--output", output)
             split.append(dsc)
     return split
 
