@@ -21,9 +21,7 @@ def test_extract_splits_the_dsc_only_after_every_image_is_extracted(
     identity.build_manifest.build_identities = [identity]
 
     monkeypatch.setattr(build_identity, "extract_as", lambda archive, member, path: None)
-    monkeypatch.setattr(
-        build_identity, "_extract_dmg", lambda dmg, output, pem_db=None: events.append((dmg.name, output))
-    )
+    monkeypatch.setattr(build_identity, "_extract_dmg", lambda dmg, output, **kwargs: events.append((dmg.name, output)))
     monkeypatch.setattr(build_identity, "_extract_kernelcache", lambda identity, output: output / "kernelcache")
     monkeypatch.setattr(
         build_identity,

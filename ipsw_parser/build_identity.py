@@ -7,10 +7,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import cached_property
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Optional, Union
 
 import requests
 from pyimg4 import IM4P  # pyright: ignore[reportMissingTypeStubs]
+from rich.progress import Progress, TaskID
 
 from ipsw_parser.archive import Archive
 from ipsw_parser.component import Component, SupportsPathByEntry
@@ -25,6 +26,14 @@ logger = logging.getLogger(__name__)
 AEA_MAGIC = b"AEA1"
 
 
+def _start(progress: Progress, name: str, phase: str) -> TaskID:
+    return progress.add_task(name, total=None, phase=phase)
+
+
+def _done(progress: Progress, task: TaskID) -> None:
+    progress.update(task, phase="done", total=1, completed=1)
+
+
 def extract_as(
     archive: Archive, member_name: str, output_path: Union[str, "os.PathLike[str]"], chunk_size: int = 64 * 1024
 ) -> None:
@@ -34,10 +43,23 @@ def extract_as(
         shutil.copyfileobj(source, target, length=chunk_size)
 
 
-def _copy_tree(src: Path, output: Path, max_reported: int = 20) -> None:
-    """Copy ``src`` into ``output``, reporting the entries which could not be copied."""
+def _copy_tree(
+    src: Path, output: Path, max_reported: int = 20, copied: Optional[Callable[[int], object]] = None
+) -> None:
+    """
+    Copy ``src`` into ``output``, reporting the entries which could not be copied.
+
+    ``copied`` is called with the size on disk of each file which is copied.
+    """
+
+    def copy(source: str, target: str) -> None:
+        shutil.copy2(source, target)
+        if copied is not None:
+            # st_blocks does not exist on Windows (where no image gets mounted anyway)
+            copied(getattr(os.lstat(source), "st_blocks", 0) * 512)
+
     try:
-        shutil.copytree(src, output, symlinks=True, dirs_exist_ok=True)
+        shutil.copytree(src, output, symlinks=True, dirs_exist_ok=True, copy_function=copy)
     except shutil.Error as e:
         # An incomplete copy would otherwise go unnoticed. When overwriting a previous extraction,
         # its symlinks and its files without write permissions are expected here.
@@ -50,7 +72,17 @@ def _copy_tree(src: Path, output: Path, max_reported: int = 20) -> None:
         logger.warning("\n  ".join([f"{len(e.args[0])} entries were not copied into {output}:", *failures]))
 
 
-def _extract_dmg(dmg: Path, output: Path, sub_path: Optional[Path] = None, pem_db: Optional[str] = None) -> None:
+def _extract_dmg(
+    dmg: Path,
+    output: Path,
+    sub_path: Optional[Path] = None,
+    pem_db: Optional[str] = None,
+    progress: Optional[Progress] = None,
+    task: Optional[TaskID] = None,
+) -> None:
+    if progress is None or task is None:
+        progress = Progress(disable=True)
+        task = _start(progress, dmg.name, "")
     # darwin system statistically have problems cleaning up after detaching the mountpoint
     with TemporaryDirectory() as temp_dir_name:
         temp_dir = Path(temp_dir_name)
@@ -61,6 +93,7 @@ def _extract_dmg(dmg: Path, output: Path, sub_path: Optional[Path] = None, pem_d
             magic = f.read(len(AEA_MAGIC))
         if magic == AEA_MAGIC:
             logger.debug("Found Apple Encrypted Archive. Decrypting...")
+            progress.update(task, phase="decrypting")
             aea_dmg = str(dmg.absolute()) + ".aea"
             dmg.rename(aea_dmg)
             dmg = temp_dir / Path(aea_dmg).name.rsplit(".", 1)[0]
@@ -74,9 +107,16 @@ def _extract_dmg(dmg: Path, output: Path, sub_path: Optional[Path] = None, pem_d
                 args += ["--pem-db", pem_db_path]
             run("ipsw", *args)
 
+        progress.update(task, phase="mounting")
         run("hdiutil", "attach", "-mountpoint", mnt, dmg)
 
-        _copy_tree(mnt if sub_path is None else mnt / sub_path, output)
+        # The files are counted by their size on disk, to add up to the used space of the volume
+        progress.update(task, phase="copying", total=shutil.disk_usage(mnt).used)
+        _copy_tree(
+            mnt if sub_path is None else mnt / sub_path,
+            output,
+            copied=lambda size: progress.update(task, advance=size),
+        )
 
         run("hdiutil", "detach", "-force", mnt)
 
@@ -250,9 +290,14 @@ class BuildIdentity(UserDict[str, Any]):
             _decode_sandbox_profiles(kernel_output, output)
             _decode_sandbox_profiles(kernel_output, output / "protobox", profile_type="protobox")
 
-    def extract(self, output: Path, pem_db: Optional[str] = None) -> None:
-        """Extract the build identity contents into a filesystem layout."""
+    def extract(self, output: Path, pem_db: Optional[str] = None, progress: Optional[Progress] = None) -> None:
+        """
+        Extract the build identity contents into a filesystem layout.
+
+        ``progress`` gets a task for each part of the extraction, whose ``phase`` field names its current step.
+        """
         logger.info(f"extracting into: {output}")
+        progress = progress or Progress(disable=True)
 
         build_identity = self.build_manifest.build_identities[0]
         archive = self.build_manifest.ipsw.archive
@@ -260,12 +305,15 @@ class BuildIdentity(UserDict[str, Any]):
         def extract_image(name: str, image_output: Path) -> None:
             image_output.mkdir(parents=True, exist_ok=True)
             logger.info(f"extracting {name} into: {image_output}")
+            task = _start(progress, name, "unpacking")
             with TemporaryDirectory() as temp_dir:
                 dmg = Path(temp_dir) / f"{name}.dmg"
                 extract_as(archive, build_identity.get_component_path(name), dmg)
-                _extract_dmg(dmg, image_output, pem_db=pem_db)
+                _extract_dmg(dmg, image_output, pem_db=pem_db, progress=progress, task=task)
+            _done(progress, task)
 
         def extract_sandbox_profiles() -> None:
+            task = _start(progress, "Sandbox profiles", "decoding")
             kernel_output = _extract_kernelcache(self, output / "System/Library/Caches/com.apple.kernelcaches")
             sandbox_profiles = output / "sandbox/profiles"
             logger.info(f"decoding sandbox profiles into: {sandbox_profiles}")
@@ -277,6 +325,7 @@ class BuildIdentity(UserDict[str, Any]):
                 _decode_sandbox_profiles(kernel_output, sandbox_profiles / "protobox", profile_type="protobox")
             except (ProcessExecutionError, FileNotFoundError, OSError) as e:
                 logger.error("Failed to extract sandbox profiles: %s", e)
+            _done(progress, task)
 
         images = {"OS": output}
         for cryptex, name in (("App", "Cryptex1,AppOS"), ("OS", "Cryptex1,SystemOS")):
@@ -290,5 +339,7 @@ class BuildIdentity(UserDict[str, Any]):
             for future in [executor.submit(extract_image, name, path) for name, path in images.items()]:
                 future.result()
             # The shared caches are all there once the images are, while the profiles may still be decoding
+            task = _start(progress, "Shared cache", "splitting")
             split_dsc(output)
+            _done(progress, task)
             sandbox.result()
