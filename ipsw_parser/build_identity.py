@@ -188,6 +188,19 @@ def _extract_kernelcache(build_identity: "BuildIdentity", output: Path) -> Path:
     return kernel_output
 
 
+def _kernel_identities(build_identity: "BuildIdentity") -> list["BuildIdentity"]:
+    """
+    Return a build identity for each kernelcache of the IPSW.
+
+    An IPSW of several devices has a kernelcache for each of them, shared by its build identities.
+    """
+    kernels: dict[str, BuildIdentity] = {}
+    for identity in build_identity.build_manifest.build_identities:
+        if identity.has_component("KernelCache"):
+            kernels.setdefault(identity.get_component_path("KernelCache"), identity)
+    return list(kernels.values())
+
+
 def _im4p_payload(data: bytes) -> bytes:
     """Return the decompressed payload of an IM4P."""
     payload = IM4P(data).payload
@@ -283,12 +296,17 @@ class BuildIdentity(UserDict[str, Any]):
             return Path(next(kernel_output.parent.glob(f"*.{arch}"))).read_bytes()
 
     def extract_sandbox_profiles(self, output: Path) -> None:
-        """Decode normal and protobox sandbox profiles into ``output``."""
-        output.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory() as temp_dir:
-            kernel_output = _extract_kernelcache(self, Path(temp_dir))
-            _decode_sandbox_profiles(kernel_output, output)
-            _decode_sandbox_profiles(kernel_output, output / "protobox", profile_type="protobox")
+        """Decode the normal and protobox sandbox profiles of every kernelcache into a directory of its own."""
+
+        def decode(kernel_identity: "BuildIdentity") -> None:
+            profiles = output / Path(kernel_identity.get_component_path("KernelCache")).name
+            with TemporaryDirectory() as temp_dir:
+                kernel_output = _extract_kernelcache(kernel_identity, Path(temp_dir))
+                _decode_sandbox_profiles(kernel_output, profiles)
+                _decode_sandbox_profiles(kernel_output, profiles / "protobox", profile_type="protobox")
+
+        with ThreadPoolExecutor() as executor:
+            list(executor.map(decode, _kernel_identities(self)))
 
     def extract(self, output: Path, pem_db: Optional[str] = None, progress: Optional[Progress] = None) -> None:
         """
@@ -312,10 +330,12 @@ class BuildIdentity(UserDict[str, Any]):
                 _extract_dmg(dmg, image_output, pem_db=pem_db, progress=progress, task=task)
             _done(progress, task)
 
-        def extract_sandbox_profiles() -> None:
-            task = _start(progress, "Sandbox profiles", "decoding")
-            kernel_output = _extract_kernelcache(self, output / "System/Library/Caches/com.apple.kernelcaches")
-            sandbox_profiles = output / "sandbox/profiles"
+        def extract_kernel(kernel_identity: "BuildIdentity") -> None:
+            name = Path(kernel_identity.get_component_path("KernelCache")).name
+            task = _start(progress, name, "decoding sandbox profiles")
+            # Kernelcaches have sandbox profiles of the same names, so each one keeps its own next to it
+            kernel_output = _extract_kernelcache(kernel_identity, output / "Kernels" / name)
+            sandbox_profiles = output / "Kernels" / name / "sandbox/profiles"
             logger.info(f"decoding sandbox profiles into: {sandbox_profiles}")
             try:
                 _decode_sandbox_profiles(kernel_output, sandbox_profiles)
@@ -332,14 +352,15 @@ class BuildIdentity(UserDict[str, Any]):
             if build_identity.has_component(name):
                 images[name] = output / "private/preboot/Cryptexes" / cryptex
 
-        # The images and the kernelcache don't depend on each other, and each of them is mostly
+        # The images and the kernelcaches don't depend on each other, and each of them is mostly
         # waiting for an external tool
         with ThreadPoolExecutor() as executor:
-            sandbox = executor.submit(extract_sandbox_profiles)
+            sandbox = [executor.submit(extract_kernel, identity) for identity in _kernel_identities(self)]
             for future in [executor.submit(extract_image, name, path) for name, path in images.items()]:
                 future.result()
             # The shared caches are all there once the images are, while the profiles may still be decoding
             task = _start(progress, "Shared cache", "splitting")
             split_dsc(output)
             _done(progress, task)
-            sandbox.result()
+            for future in sandbox:
+                future.result()
