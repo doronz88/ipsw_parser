@@ -1,3 +1,5 @@
+import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
@@ -7,14 +9,15 @@ import pytest
 from ipsw_parser import build_identity
 from ipsw_parser.build_identity import BuildIdentity
 
+CRYPTEX_DSC = "private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld"
+
 if TYPE_CHECKING:
     from ipsw_parser.build_manifest import BuildManifest
 
 
-def test_extract_splits_the_dsc_only_after_every_image_is_extracted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_extract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     events: list = []
+    cryptex_dsc_is_split = threading.Event()
     manifest = {name: {"Info": {"Path": f"{name}.dmg"}} for name in ("OS", "Cryptex1,AppOS", "Cryptex1,SystemOS")}
     build_manifest = cast("BuildManifest", SimpleNamespace(ipsw=SimpleNamespace(archive=None)))
     # Two devices, the first of them having two build identities (erase and upgrade)
@@ -26,8 +29,20 @@ def test_extract_splits_the_dsc_only_after_every_image_is_extracted(
     identity = identities[0]
     identity.build_manifest.build_identities = identities
 
+    def extract_dmg(dmg: Path, output: Path, **kwargs: object) -> None:
+        if dmg.name == "OS.dmg":
+            # The OS image is the last one to be done
+            events.append(("split before the OS is done", cryptex_dsc_is_split.wait(timeout=10)))
+        events.append((dmg.name, output))
+
+    def split_dsc(root: Path, directories: list, output: Path) -> None:
+        assert output != root
+        events.append(("split", root, *directories))
+        if directories == [CRYPTEX_DSC]:
+            cryptex_dsc_is_split.set()
+
     monkeypatch.setattr(build_identity, "extract_as", lambda archive, member, path: None)
-    monkeypatch.setattr(build_identity, "_extract_dmg", lambda dmg, output, **kwargs: events.append((dmg.name, output)))
+    monkeypatch.setattr(build_identity, "_extract_dmg", extract_dmg)
     monkeypatch.setattr(
         build_identity,
         "_extract_kernelcache",
@@ -38,28 +53,37 @@ def test_extract_splits_the_dsc_only_after_every_image_is_extracted(
         "_decode_sandbox_profiles",
         lambda kernel, output, profile_type=None: events.append(("sandbox", output)),
     )
-    monkeypatch.setattr(build_identity, "split_dsc", lambda output: events.append(("split", output)))
+    # Only the cryptex has a shared cache
+    monkeypatch.setattr(
+        build_identity, "find_dsc", lambda directory: [directory] if "Cryptexes" in str(directory) else []
+    )
+    monkeypatch.setattr(build_identity, "split_dsc", split_dsc)
 
     identity.extract(tmp_path)
 
     cryptexes = tmp_path / "private/preboot/Cryptexes"
-    images = {
-        ("OS.dmg", tmp_path),
-        ("Cryptex1,AppOS.dmg", cryptexes / "App"),
-        ("Cryptex1,SystemOS.dmg", cryptexes / "OS"),
-    }
-    split = events.index(("split", tmp_path))
-    assert images <= set(events[:split])
-    # Every kernelcache is extracted once, and has sandbox profiles of its own
-    assert sorted(event for event in events if event[0] != "split" and event not in images) == sorted(
-        event
-        for kernel in set(kernels)
-        for event in (
-            ("kernel", tmp_path / "Kernels" / kernel / kernel),
-            ("sandbox", tmp_path / "Kernels" / kernel / "sandbox/profiles"),
-            ("sandbox", tmp_path / "Kernels" / kernel / "sandbox/profiles/protobox"),
-        )
+    # The shared cache of the cryptex is split once the cryptex is extracted, without waiting for the OS
+    assert sorted(events, key=str) == sorted(
+        [
+            ("OS.dmg", tmp_path),
+            ("Cryptex1,AppOS.dmg", cryptexes / "App"),
+            ("Cryptex1,SystemOS.dmg", cryptexes / "OS"),
+            ("split", tmp_path, CRYPTEX_DSC),
+            ("split before the OS is done", True),
+            # Every kernelcache is extracted once, and has sandbox profiles of its own
+            *(
+                event
+                for kernel in set(kernels)
+                for event in (
+                    ("kernel", tmp_path / "Kernels" / kernel / kernel),
+                    ("sandbox", tmp_path / "Kernels" / kernel / "sandbox/profiles"),
+                    ("sandbox", tmp_path / "Kernels" / kernel / "sandbox/profiles/protobox"),
+                )
+            ),
+        ],
+        key=str,
     )
+    assert events.index(("Cryptex1,SystemOS.dmg", cryptexes / "OS")) < events.index(("split", tmp_path, CRYPTEX_DSC))
 
 
 def test_sandbox_profiles_of_every_kernelcache_get_a_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -87,3 +111,22 @@ def test_sandbox_profiles_of_every_kernelcache_get_a_directory(tmp_path: Path, m
         for kernel in set(kernels)
         for directory in (tmp_path / kernel, tmp_path / kernel / "protobox")
     )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="images are only extracted on macOS")
+def test_move_tree_goes_through_the_symlinks_of_the_destination(tmp_path: Path) -> None:
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    (src / "Frameworks/WebKit.framework").mkdir(parents=True)
+    (src / "Frameworks/WebKit.framework/WebKit").write_bytes(b"webkit")
+    (src / "Frameworks/Foundation.framework").mkdir()
+    (src / "Frameworks/Foundation.framework/Foundation").write_bytes(b"foundation")
+    (dst / "Cryptex/WebKit.framework").mkdir(parents=True)
+    (dst / "Frameworks").mkdir()
+    (dst / "Frameworks/WebKit.framework").symlink_to("../Cryptex/WebKit.framework")
+
+    build_identity._move_tree(src, dst)
+
+    assert not src.exists()
+    assert (dst / "Frameworks/WebKit.framework").is_symlink()
+    assert (dst / "Cryptex/WebKit.framework/WebKit").read_bytes() == b"webkit"
+    assert (dst / "Frameworks/Foundation.framework/Foundation").read_bytes() == b"foundation"

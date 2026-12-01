@@ -15,7 +15,7 @@ from rich.progress import Progress, TaskID
 
 from ipsw_parser.archive import Archive
 from ipsw_parser.component import Component, SupportsPathByEntry
-from ipsw_parser.dsc import split_dsc
+from ipsw_parser.dsc import DSC_DIRECTORIES, find_dsc, split_dsc
 from ipsw_parser.process import ProcessExecutionError, run
 
 if TYPE_CHECKING:
@@ -70,6 +70,17 @@ def _copy_tree(
         if len(failures) > max_reported:
             failures[max_reported:] = [f"... and {len(failures) - max_reported} more"]
         logger.warning("\n  ".join([f"{len(e.args[0])} entries were not copied into {output}:", *failures]))
+
+
+def _move_tree(src: Path, dst: Path) -> None:
+    """Move the files of ``src`` into ``dst``, through the symlinks to directories ``dst`` already has."""
+    for directory, directories, files in os.walk(src):
+        target = dst / os.path.relpath(directory, src)
+        target.mkdir(parents=True, exist_ok=True)
+        # walk() does not go into a symlink to a directory: it is moved like a file
+        for name in files + [name for name in directories if os.path.islink(os.path.join(directory, name))]:
+            os.replace(os.path.join(directory, name), target / name)
+    shutil.rmtree(src)
 
 
 def _extract_dmg(
@@ -320,7 +331,7 @@ class BuildIdentity(UserDict[str, Any]):
         build_identity = self.build_manifest.build_identities[0]
         archive = self.build_manifest.ipsw.archive
 
-        def extract_image(name: str, image_output: Path) -> None:
+        def extract_image(name: str, image_output: Path, dsc_directory: Optional[str]) -> None:
             image_output.mkdir(parents=True, exist_ok=True)
             logger.info(f"extracting {name} into: {image_output}")
             task = _start(progress, name, "unpacking")
@@ -329,6 +340,13 @@ class BuildIdentity(UserDict[str, Any]):
                 extract_as(archive, build_identity.get_component_path(name), dmg)
                 _extract_dmg(dmg, image_output, pem_db=pem_db, progress=progress, task=task)
             _done(progress, task)
+            # The shared cache of an image is split as soon as it is there, whatever the other images are
+            # doing. Not into the output yet: its libraries go through symlinks of the OS image (those of
+            # WebKit lead to the cryptex, for instance), which have to be there first.
+            if dsc_directory is not None and find_dsc(output / dsc_directory):
+                task = _start(progress, f"{name} shared cache", "splitting")
+                split_dsc(output, [dsc_directory], output=split_output)
+                _done(progress, task)
 
         def extract_kernel(kernel_identity: "BuildIdentity") -> None:
             name = Path(kernel_identity.get_component_path("KernelCache")).name
@@ -347,20 +365,23 @@ class BuildIdentity(UserDict[str, Any]):
                 logger.error("Failed to extract sandbox profiles: %s", e)
             _done(progress, task)
 
-        images = {"OS": output}
-        for cryptex, name in (("App", "Cryptex1,AppOS"), ("OS", "Cryptex1,SystemOS")):
+        # On the volume of the output, for its files to be moved rather than copied
+        split_output = output / ".shared-cache"
+
+        # Each image, with the directory of its shared cache (the System/Cryptexes/OS symlink of the OS
+        # image leads to the one of the cryptex)
+        system_dsc, cryptex_dsc = DSC_DIRECTORIES[:2]
+        images: dict[str, tuple[Path, Optional[str]]] = {"OS": (output, system_dsc)}
+        for cryptex, name, dsc_directory in (("App", "Cryptex1,AppOS", None), ("OS", "Cryptex1,SystemOS", cryptex_dsc)):
             if build_identity.has_component(name):
-                images[name] = output / "private/preboot/Cryptexes" / cryptex
+                images[name] = (output / "private/preboot/Cryptexes" / cryptex, dsc_directory)
 
         # The images and the kernelcaches don't depend on each other, and each of them is mostly
         # waiting for an external tool
         with ThreadPoolExecutor() as executor:
-            sandbox = [executor.submit(extract_kernel, identity) for identity in _kernel_identities(self)]
-            for future in [executor.submit(extract_image, name, path) for name, path in images.items()]:
-                future.result()
-            # The shared caches are all there once the images are, while the profiles may still be decoding
-            task = _start(progress, "Shared cache", "splitting")
-            split_dsc(output)
-            _done(progress, task)
-            for future in sandbox:
-                future.result()
+            jobs = [executor.submit(extract_kernel, identity) for identity in _kernel_identities(self)]
+            jobs += [executor.submit(extract_image, name, *image) for name, image in images.items()]
+            for job in jobs:
+                job.result()
+        if split_output.exists():
+            _move_tree(split_output, output)
