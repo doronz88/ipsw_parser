@@ -5,6 +5,8 @@ from typing import Annotated, Optional
 
 import ansilogs
 import typer
+from rich.console import Console
+from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn, TimeElapsedColumn
 
 from ipsw_parser.ipsw import IPSW
 
@@ -62,7 +64,16 @@ def extract(ipsw: IpswArgument, output: OutputArgument, pem_db: PemDbOption = No
     if not output.exists():
         output.mkdir(parents=True, exist_ok=True)
 
-    parsed_ipsw.build_manifest.build_identities[0].extract(output, pem_db=pem_db)
+    # Log records keep being printed, above the progress display (which is not drawn unless on a terminal)
+    with Progress(
+        SpinnerColumn(finished_text="[green]✓"),
+        TextColumn("[bold]{task.description}[/] [dim]{task.fields[phase]}"),
+        BarColumn(),
+        TaskProgressColumn(text_format_no_percentage=""),
+        TimeElapsedColumn(),
+        console=Console(stderr=True),
+    ) as progress:
+        parsed_ipsw.build_manifest.build_identities[0].extract(output, pem_db=pem_db, progress=progress)
     parsed_ipsw.archive.extractall(
         path=output, members=[f for f in parsed_ipsw.archive.filelist if f.filename.startswith("Firmware")]
     )
