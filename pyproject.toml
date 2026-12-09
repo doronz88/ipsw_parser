@@ -39,7 +39,7 @@ ipsw-parser = "ipsw_parser.__main__:cli"
 exclude = ["docs*", "tests*"]
 
 [tool.setuptools.package-data]
-ipsw_parser = ["py.typed"]
+ipsw_parser = ["py.typed", "sandbox/viewer.html"]
 
 [tool.setuptools.dynamic]
 dependencies = { file = ["requirements.txt"] }

@@ -25,6 +25,8 @@ from ipsw_parser.dsc import DSC_DIRECTORIES, find_dsc, split_dsc
 from ipsw_parser.process import ProcessExecutionError, run
 from ipsw_parser.sandbox import SandboxDecompileError, decompile_collection
 from ipsw_parser.sandbox.kernel import find_sandbox_data
+from ipsw_parser.sandbox.processes import INDEX_NAME, find_executables, index_processes, write_index
+from ipsw_parser.sandbox.report import load_graphs, write_agents
 
 if TYPE_CHECKING:
     from ipsw_parser.build_manifest import BuildManifest
@@ -297,6 +299,29 @@ def _decode_sandbox_profiles_using_ipsw(
             future.result()
 
 
+def _index_sandbox(output: Path) -> None:
+    """
+    Write the profile of each executable of an extraction next to the profiles of each of its kernelcaches,
+    and the notes telling how to ask about them.
+    """
+    kernels = output / "Kernels"
+    names = (
+        sorted(entry.name for entry in kernels.iterdir() if (entry / entry.name).is_file()) if kernels.is_dir() else []
+    )
+    executables = None
+    for name in names:
+        try:
+            graphs = load_graphs(find_sandbox_data((kernels / name / name).read_bytes()))
+            executables = find_executables(output) if executables is None else executables
+            processes = index_processes(executables, graphs["builtin"], graphs.get("protobox"), graphs["platform"])
+            (kernels / name / "sandbox").mkdir(exist_ok=True)
+            write_index(kernels / name / "sandbox" / INDEX_NAME, processes)
+        except (ValueError, KeyError, OSError) as e:
+            # The sandbox profiles of this kernelcache are not in a format which is read
+            logger.warning(f"the executables of {name} were not given their sandbox profiles: {e}")
+    write_agents(output, names)
+
+
 def _extract_kernelcache(build_identity: "BuildIdentity", output: Path) -> Path:
     kernel_component = build_identity.get_component("KernelCache")
     kernel_path = Path(kernel_component.path)
@@ -492,3 +517,6 @@ class BuildIdentity(UserDict[str, Any]):
                 job.result()
         if split_output.exists():
             _move_tree(split_output, output)
+        task = _start(progress, "sandbox profiles", "indexing executables")
+        _index_sandbox(output)
+        _done(progress, task)
