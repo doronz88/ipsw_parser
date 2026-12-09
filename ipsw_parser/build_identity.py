@@ -6,7 +6,7 @@ import os
 import shutil
 import struct
 from collections import UserDict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from functools import cached_property
 from pathlib import Path
@@ -269,36 +269,30 @@ def _decode_sandbox_profiles_using_ipsw(
             logger.warning(f"failed to decode the sandbox profiles at once, decoding them one by one: {e}")
         else:
             for profile in profiles:
-                # Not with_suffix(): see decode_worker
+                # Not with_suffix(): see below
                 (output / f"{profile['name']}.sb").write_text(profile["sbpl"])
             return
 
     profile_names = names or run("ipsw", *args).splitlines()
 
-    def decode_worker(profile_name: str) -> None:
-        # Not with_suffix(): it would cut a dotted name short, and com.apple.cloudd would share
-        # com.apple.sb with every other com.apple.* profile
-        profile_path = output / f"{profile_name}.sb"
-        decode_args: list[Union[str, Path]] = ["sb", "dec", kernel_output, profile_name]
+    def decode(name: str) -> Optional[str]:
+        """Return the SBPL of a profile, or None when ipsw cannot decode it."""
+        command: list[Union[str, Path]] = ["sb", "dec", kernel_output, name]
         if profile_type is not None:
-            decode_args += ["--type", profile_type]
+            command += ["--type", profile_type]
         try:
-            profile = run("ipsw", *decode_args)
+            return run("ipsw", *command)
         except ProcessExecutionError as e:
-            logger.warning(f"failed to decode sandbox profile {profile_name}: {e}")
-            return
-        profile_path.write_text(profile)
+            logger.warning(f"failed to decode sandbox profile {name}: {e}")
+            return None
 
-    with ThreadPoolExecutor(max_workers=os.cpu_count()) as executor:
-        futures = [
-            executor.submit(
-                decode_worker,
-                profile_name,
-            )
-            for profile_name in profile_names
-        ]
-        for future in as_completed(futures):
-            future.result()
+    # An ipsw process for each profile, several at a time
+    with ThreadPoolExecutor() as executor:
+        for name, sbpl in zip(profile_names, executor.map(decode, profile_names)):
+            if sbpl is not None:
+                # Not with_suffix(): it would cut a dotted name short, and com.apple.cloudd would share
+                # com.apple.sb with every other com.apple.* profile
+                (output / f"{name}.sb").write_text(sbpl)
 
 
 def _index_sandbox(output: Path) -> None:
