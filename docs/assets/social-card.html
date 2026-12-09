@@ -1,0 +1,82 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<!-- The social preview of the project: rendered to social-card.png at 1280x640 (see the comment at the end) -->
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 1280px; height: 640px; }
+  body {
+    display: flex; flex-direction: column; justify-content: center;
+    padding: 0 96px;
+    background: #0c1030;
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    color: #ffffff;
+    position: relative;
+    overflow: hidden;
+  }
+  /* the mark again, faint and large, in the background */
+  .bg { position: absolute; right: -90px; top: 50%; transform: translateY(-50%); opacity: 0.07; filter: grayscale(1) brightness(4); }
+  .row { display: flex; align-items: center; gap: 40px; z-index: 1; }
+  .logo { width: 200px; height: 200px; flex: none; }
+  .name { font-size: 104px; font-weight: 800; letter-spacing: -2px; line-height: 1; }
+  .accent { color: #ffd43b; }
+  .tagline { margin-top: 40px; font-size: 38px; font-weight: 400; color: #c8cde0; max-width: 1000px; line-height: 1.3; z-index: 1; }
+  .pill { display: inline-block; margin-top: 36px; font-size: 26px; color: #9aa0b5; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; z-index: 1; }
+  .bar { position: absolute; left: 0; bottom: 0; height: 12px; width: 100%; background: linear-gradient(90deg, #3949ab 0 33.3%, #3b74c4 33.3% 66.6%, #ffd43b 66.6% 100%); }
+</style>
+</head>
+<body>
+  <svg class="bg" width="560" height="560" viewBox="0 0 256 256" xmlns="http://www.w3.org/2000/svg">
+  <!-- the images of an IPSW, taken apart: the bottom two still packed, the top one lifted out -->
+  <g stroke-linejoin="round" stroke-width="6">
+    <path d="M28 176 L128 226 L128 244 L28 194 Z" fill="#303f9f" stroke="#303f9f"/>
+    <path d="M228 176 L128 226 L128 244 L228 194 Z" fill="#283593" stroke="#283593"/>
+    <path d="M128 126 L228 176 L128 226 L28 176 Z" fill="#3949ab" stroke="#3949ab"/>
+  </g>
+  <g stroke-linejoin="round" stroke-width="6">
+    <path d="M28 136 L128 186 L128 204 L28 154 Z" fill="#2f5fa3" stroke="#2f5fa3"/>
+    <path d="M228 136 L128 186 L128 204 L228 154 Z" fill="#254c85" stroke="#254c85"/>
+    <path d="M128 86 L228 136 L128 186 L28 136 Z" fill="#3b74c4" stroke="#3b74c4"/>
+  </g>
+  <g stroke-linejoin="round" stroke-width="6">
+    <path d="M28 64 L128 114 L128 132 L28 82 Z" fill="#e6b800" stroke="#e6b800"/>
+    <path d="M228 64 L128 114 L128 132 L228 82 Z" fill="#c79a00" stroke="#c79a00"/>
+    <path d="M128 14 L228 64 L128 114 L28 64 Z" fill="#ffd43b" stroke="#ffd43b"/>
+  </g>
+  <path d="M62 64 L182 64" fill="none" stroke="#1a237e" stroke-width="9" stroke-linecap="round" stroke-dasharray="1 17"/>
+  <rect x="184" y="52" width="22" height="24" rx="6" fill="#1a237e"/>
+  <rect x="191" y="59" width="8" height="10" rx="3" fill="#ffd43b"/>
+</svg>
+
+  <div class="row">
+    <svg class="logo" viewBox="0 0 256 256" xmlns="http://www.w3.org/2000/svg">
+  <!-- the images of an IPSW, taken apart: the bottom two still packed, the top one lifted out -->
+  <g stroke-linejoin="round" stroke-width="6">
+    <path d="M28 176 L128 226 L128 244 L28 194 Z" fill="#303f9f" stroke="#303f9f"/>
+    <path d="M228 176 L128 226 L128 244 L228 194 Z" fill="#283593" stroke="#283593"/>
+    <path d="M128 126 L228 176 L128 226 L28 176 Z" fill="#3949ab" stroke="#3949ab"/>
+  </g>
+  <g stroke-linejoin="round" stroke-width="6">
+    <path d="M28 136 L128 186 L128 204 L28 154 Z" fill="#2f5fa3" stroke="#2f5fa3"/>
+    <path d="M228 136 L128 186 L128 204 L228 154 Z" fill="#254c85" stroke="#254c85"/>
+    <path d="M128 86 L228 136 L128 186 L28 136 Z" fill="#3b74c4" stroke="#3b74c4"/>
+  </g>
+  <g stroke-linejoin="round" stroke-width="6">
+    <path d="M28 64 L128 114 L128 132 L28 82 Z" fill="#e6b800" stroke="#e6b800"/>
+    <path d="M228 64 L128 114 L128 132 L228 82 Z" fill="#c79a00" stroke="#c79a00"/>
+    <path d="M128 14 L228 64 L128 114 L28 64 Z" fill="#ffd43b" stroke="#ffd43b"/>
+  </g>
+  <path d="M62 64 L182 64" fill="none" stroke="#1a237e" stroke-width="9" stroke-linecap="round" stroke-dasharray="1 17"/>
+  <rect x="184" y="52" width="22" height="24" rx="6" fill="#1a237e"/>
+  <rect x="191" y="59" width="8" height="10" rx="3" fill="#ffd43b"/>
+</svg>
+    <div class="name">ipsw<span class="accent">-</span>parser</div>
+  </div>
+
+  <div class="tagline">Parse and extract Apple firmware: the filesystem of an IPSW, its kernelcache and its sandbox profiles, from the command line or from Python.</div>
+  <div class="pill">$ python3 -m pip install -U ipsw-parser</div>
+  <div class="bar"></div>
+  <!-- "Google Chrome" --headless --screenshot=social-card.png --window-size=1280,640 --force-device-scale-factor=2 social-card.html -->
+</body>
+</html>
