@@ -1,0 +1,308 @@
+# Answering queries
+
+How `sb check` and `sb who-can` work out what a profile decides, how to read their answers, and the two other
+views of the same graphs: the SQLite database of `sb export` and the page of `sb graph`. For the commands and
+their options, see [the `sb` commands](../guides/sandbox.md); for the same from Python,
+[the Python API](../guides/python-api.md).
+
+The examples were run on an extraction of iOS 27.3 (24C65). `EXTRACTED` stands for its directory.
+
+## The idea
+
+A query does not read decompiled text. It **walks the compiled graph** of the operation, from its first node
+down to a decision, the way the kernel would. At each test, one of three things is true:
+
+- the query tells whether it matches: only that branch is followed;
+- the query tells that it does not: only the other one is;
+- **nothing tells**: both are followed, and the test becomes a condition of whatever is reached.
+
+The answer is every decision which can be reached, each with the ways of reaching it. Its verdict is `allow` or
+`deny` when a single decision is left, and `conditional` otherwise.
+
+```console
+$ ipsw-parser sb check EXTRACTED network-outbound --profile nointernet --no-platform
+builtin profile nointernet, network-outbound: conditional
+  allow  [decided by nointernet]
+    - (control-name "com.apple.flow-divert")
+    - not (control-name "com.apple.flow-divert")
+      and not (local ip "*:*")
+  deny  [decided by nointernet]
+    - not (control-name "com.apple.flow-divert")
+      and (local ip "*:*")
+```
+
+Each line starting with `-` is one way: a conjunction of tests which match, or do not (`not`). `always` means
+no test is left.
+
+## What decides a test
+
+### A value: `FILTER=VALUE`
+
+`global-name=com.apple.tccd` tells what the `global-name` filter is compared with. Every test of that filter is
+then decided, by matching its arguments against the value:
+
+| Argument | Matches when |
+|---|---|
+| `(literal "x")`, `(global-name "x")` | the value is `x` |
+| `(prefix "x")`, `(global-name-prefix "x")` | the value starts with `x` |
+| `(subpath "x")` | the value is `x`, or is below it |
+| `(regex #"x")`, `(global-name-regex #"x")` | the expression is found in the value |
+| `(syscall-number SYS_open)` | the value is the same name. A name and a number are not compared: the test stays undecided. |
+
+Matching is case-sensitive. A value may be given several times, for several names of the same thing (an IOKit
+class and those it inherits from).
+
+Only filters which test **one value of the operation** take a value: `path`, `global-name`, `local-name`,
+`xpc-service-name`, `sysctl-name`, `syscall-number`, `iokit-registry-entry-class`, `preference-domain`,
+`notification-name`, `vnode-type`, `signing-identifier` and about thirty others (`VALUE_FILTERS` in
+`query.py`; `sb check --help` lists them). The others test one fact among several a process has (its
+attributes, the extensions it holds), and a single value would decide them wrongly:
+
+```console
+$ ipsw-parser sb check EXTRACTED mach-lookup foo=bar --profile backboardd
+Invalid value: foo: not a filter which tests a single value. Assume its argument instead.
+```
+
+### A variable: `--var NAME=VALUE`
+
+Paths of profiles refer to variables: `${HOME}`, `${FRONT_USER_HOME}`, `${PROCESS_TEMP_DIR}`, `${ANY_UUID}`...
+A pattern whose variable has no value is not decided, unless the text before the variable already rules the
+value out. Giving the variables is what turns most file answers into a verdict:
+
+```console
+$ ipsw-parser sb check EXTRACTED file-read-data path=/private/var/mobile/Library/SMS/sms.db \
+      vnode-type=REGULAR-FILE --process Diagnostics --no-extension --no-platform \
+      --var HOME=/private/var/mobile/Containers/Data/Application/X \
+      --var FRONT_USER_HOME=/private/var/mobile --var ANY_USER_HOME=/private/var/mobile \
+      --var PROCESS_TEMP_DIR=/private/var/mobile/Containers/Data/Application/X/tmp
+builtin profile container, file-read-data: deny
+  deny  [decided by baseline]
+    - always
+Applications/Diagnostics.app/Diagnostics: profile container (platform-rule), protobox None
+```
+
+Without the four `--var`, the same query is `conditional`, on tests such as
+`(subpath "${FRONT_USER_HOME}/Library/Carrier Bundles/Overlay")`.
+
+### An assumption: `--assume`, `--assume-not`
+
+For a test no value decides, say what its argument is, by its SBPL source as an answer prints it:
+
+```console
+--assume '(system-attribute internal-build)'
+--assume-not '(process-attribute is-platform-binary)'
+```
+
+### A whole filter: `--without`, `--no-extension`, `--no-entitlement`
+
+`--without FILTER` says that no test of the filters whose name starts with `FILTER` matches: the operation has
+no such thing. A lookup of a global name has no local name and no XPC service name, so:
+
+```console
+$ ipsw-parser sb check EXTRACTED mach-lookup global-name=com.apple.no.such --profile backboardd \
+      --no-platform --no-extension --without local-name --without xpc-service-name
+builtin profile backboardd, mach-lookup: conditional
+  allow  [decided by baseline]
+    - (profile-flag "autobox-client-telemetry")
+  deny  [decided by baseline]
+    - not (profile-flag "autobox-client-telemetry")
+```
+
+`--no-extension` is `--without extension` (the process holds no sandbox extension), and `--no-entitlement` says
+that it has none of the entitlements which are tested. Without these three options, the same query lists a
+dozen ways, most of them through an extension the process might hold.
+
+### Entitlements: `--process`
+
+With `--process`, the executable is looked up in the index of the extraction
+(see [which profile a process gets](sandbox-overview.md#which-profile-a-process-gets)), its profile is the one
+which is asked, and its entitlements and signing identifier are read from its code signature: the tests about
+them are decided. It needs an extracted IPSW.
+
+What is decided from entitlements: whether one is present, whether it is true, and the value of a string one.
+An entitlement whose value is an array is left undecided.
+
+### Profile flags
+
+A `profile-flag` test is decided from the profile which is asked: it matches when the profile enables the flag,
+and does not when another profile may enable it but this one does not. It is left undecided when only an
+ancestor of the profile enables it, or when no profile does (which is the case of
+`autobox-client-telemetry` above: something else sets it).
+
+## Delegation
+
+When the decision which is reached is `delegate`, the walk goes on in the **same operation of the parent
+profile**, with the profile flags of the profile which was asked. The answer tells which profile decided:
+
+```console
+$ ipsw-parser sb check EXTRACTED sysctl-read sysctl-name=kern.hv_vmm_present --profile backboardd --no-platform
+builtin profile backboardd, sysctl-read: allow
+  allow  [decided by baseline]
+    - always
+```
+
+A condition which led to the parent is kept, and the parent is not followed through the opposite of it.
+
+## The platform profile, and the protobox one
+
+`check` asks the profile, and then the platform profile, which has rules for every process. With `--process`,
+it also asks the protobox profile of the executable, if it has one. Each is answered on its own:
+
+```console
+$ ipsw-parser sb check EXTRACTED mach-lookup global-name=com.apple.tccd --process mobileassetd \
+      --no-platform --no-extension
+builtin profile mobileassetd, mach-lookup: allow
+  allow  [decided by mobileassetd]
+    - always
+protobox profile mobileassetd, mach-lookup: conditional
+  allow  [decided by mobileassetd]
+    - (xpc-service-name "com.apple.STExtractionService") (or 1 more)
+  ...
+```
+
+The answers are **not merged**: how the kernel combines them is not known here
+(see [the overview](sandbox-overview.md#where-the-profiles-are)). The answer of the platform profile is usually
+long, since most of its tests are about the process (`is-platform-binary`, `is-sandboxed`); `--no-platform`
+leaves it out.
+
+## Message filters and modifiers
+
+A decision is printed with its modifiers (`deny (with no-report)`, `allow (with authority)`). When it applies a
+message filter, what the filter decides is printed below it, as an answer of its own for the operation it
+filters.
+
+## The limit
+
+An answer holds at most `--limit` ways (64 by default). Beyond that it is cut, says so, and its verdict is
+`conditional` whatever was reached:
+
+```console
+$ ipsw-parser sb check EXTRACTED mach-lookup global-name=com.apple.no.such --profile backboardd \
+      --no-platform --limit 2
+  ...
+  ... and more than --limit 2 ways: raise it, or tell more (FILTER=VALUE, --var, --assume)
+```
+
+The walk is memoised per node and does not recurse, so a query takes about a second whatever the profile; most
+of that second is reading the kernelcache.
+
+## `who-can`
+
+`who-can` asks every profile of a collection, and lists those which may allow the operation: `allow` ones, and
+`conditional` ones with the ways of being allowed.
+
+```console
+$ ipsw-parser sb who-can EXTRACTED iokit-open-user-client \
+      iokit-registry-entry-class=IOSurfaceRootUserClient --no-extension --no-entitlement
+baseline: conditional
+  allow  [decided by baseline]
+    - (profile-flag "autobox-client-telemetry")
+AirTraffic: allow
+AutoFillHelper: conditional
+  allow  [decided by baseline]
+    - (profile-flag "autobox-client-telemetry")
+BTServer: allow
+...
+```
+
+Of the 296 builtin profiles, 80 answer `allow` and 41 `conditional` to this one.
+
+## Reading an answer safely
+
+- **`allow` and `deny` are what the compiled rules decide for what you gave.** A value you did not give was
+  not assumed: had it mattered, the answer would be `conditional`.
+- **`conditional` is not "maybe allowed"**: read the ways. A way through
+  `(extension "com.apple.security.exception...")` only exists for a process which was given that extension.
+- **A profile is not a process.** `--profile container` is the answer of the profile, for every app which has
+  it. `--process` adds what is known of one executable.
+- **Check the name of the filter.** A filter the operation does not test decides nothing, silently:
+  `path=/x` on `mach-lookup` changes no answer.
+
+## The SQLite database
+
+`sb export EXTRACTED sandbox.sqlite` writes the graphs as they are compiled, with no interpretation (75 MB and
+2 seconds for this kernelcache):
+
+| Table | Columns | |
+|---|---|---|
+| `profile` | `id`, `collection`, `name`, `parent`, `enabled_flags` | `collection` is `builtin`, `protobox` or `platform`; `enabled_flags` is a JSON array |
+| `operation` | `profile`, `name`, `node` | The node the rules of an operation of a profile start at |
+| `node` | `id`, `collection`, `kind`, `filter`, `decision`, `modifiers` | `kind` is `filter` (a test) or `decision`; `modifiers` is a JSON array |
+| `argument` | `node`, `text` | The SBPL source of each argument of a test, which matches when any does |
+| `edge` | `src`, `dst`, `branch` | `match`, `unmatch`, or `message-filter:<operation>` from a decision to the rules of its message filter |
+| `process` | `path`, `name`, `signing_identifier`, `profile`, `source`, `certainty`, `protobox` | Only when the database is made from an extraction |
+
+What an operation is decided as without any test:
+
+```sql
+SELECT o.name AS operation, n.decision, n.modifiers
+FROM profile p JOIN operation o ON o.profile = p.id JOIN node n ON n.id = o.node
+WHERE p.collection = 'builtin' AND p.name = 'nointernet' AND n.kind = 'decision' AND n.decision = 'deny';
+```
+
+```text
+    operation       decision  modifiers
+------------------  --------  ---------
+file-write-setugid  deny      []
+storage-class-map   deny      []
+system-kas-info     deny      []
+```
+
+Which profiles extend which:
+
+```sql
+SELECT coalesce(parent, '(none)') AS parent, count(*) AS profiles
+FROM profile WHERE collection = 'builtin' GROUP BY parent ORDER BY 2 DESC;
+```
+
+```text
+          parent             profiles
+---------------------------  --------
+baseline                          265
+(none)                             19
+restrictive-extension               4
+...
+```
+
+How many profiles have a `mach-lookup` rule which names a service, by following the edges from the node the
+operation starts at:
+
+```sql
+WITH RECURSIVE reach(profile, id) AS (
+  SELECT o.profile, o.node FROM operation o JOIN profile p ON p.id = o.profile
+  WHERE o.name = 'mach-lookup' AND p.collection = 'builtin'
+  UNION
+  SELECT r.profile, e.dst FROM edge e JOIN reach r ON e.src = r.id WHERE e.branch IN ('match', 'unmatch')
+)
+SELECT count(DISTINCT r.profile) AS profiles
+FROM reach r JOIN argument a ON a.node = r.id
+WHERE a.text = '(global-name "com.apple.tccd")';
+```
+
+```text
+250
+```
+
+!!! warning "A rule which names a service is not an answer"
+    The last query tells that 250 profiles **test** this name on the way to some decision, not that they allow
+    the lookup: that depends on the branch which is taken, and on the parent profile when the decision is
+    delegated. SQL over the nodes is for exploring the rules. For "is it allowed", ask `check` or `who-can`,
+    which follow the graph. There is no table of rules: listing every path of every graph does not fit in one.
+
+## The page of `sb graph`
+
+`sb graph EXTRACTED graph.html` writes one self-contained page (17 MB here) which opens offline. It has the
+collections and their profiles on the left, then the operations of a profile, each with either its decision or
+the size of its graph, then the graph: a box per test, a line to the right when it matches and a line down when
+it does not, a pill per decision. Selecting a node lists its arguments and the chain of tests leading to it; a
+`delegate` decision has a button which opens the same operation in the parent profile.
+
+It shows the compiled graph and decides nothing: it does not know a value from another.
+
+## In the code
+
+- `ipsw_parser/sandbox/query.py`: `Query` (`check`, `who_can`), `match_text()`, `VALUE_FILTERS`.
+- `ipsw_parser/sandbox/sandbox.py`: `Sandbox.check()` and `Sandbox.who_can()`, which the commands call.
+- `ipsw_parser/sandbox/report.py`: `write_sqlite()` and its `SCHEMA`, `write_html()`.
+- `ipsw_parser/sandbox/viewer.html`: the page.
+- `tests/test_sandbox_query.py`: one small graph per rule of this page.
