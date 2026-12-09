@@ -1,8 +1,11 @@
 # ipsw-parser
 
-[![Python application](https://github.com/doronz88/ipsw_parser/workflows/Python%20application/badge.svg)](https://github.com/doronz88/ipsw_parser/actions/workflows/python-app.yml "Python application action")
-[![Pypi version](https://img.shields.io/pypi/v/ipsw_parser.svg)](https://pypi.org/project/ipsw_parser/ "PyPi package")
-[![Downloads](https://static.pepy.tech/personalized-badge/ipsw_parser?period=total&units=none&left_color=grey&right_color=blue&left_text=Downloads)](https://pepy.tech/project/ipsw_parser)
+[![Python application](https://github.com/doronz88/ipsw_parser/actions/workflows/python-app.yml/badge.svg?branch=master)](https://github.com/doronz88/ipsw_parser/actions/workflows/python-app.yml?query=branch%3Amaster "Python application action")
+[![Pypi version](https://img.shields.io/pypi/v/ipsw-parser.svg)](https://pypi.org/project/ipsw-parser/ "PyPi package")
+[![Python versions](https://img.shields.io/pypi/pyversions/ipsw-parser)](https://pypi.org/project/ipsw-parser/ "Supported Python versions")
+[![License](https://img.shields.io/pypi/l/ipsw-parser)](https://github.com/doronz88/ipsw_parser/blob/master/LICENSE "License")
+[![Docs](https://img.shields.io/badge/docs-online-blue)](https://doronz88.github.io/ipsw_parser/ "Documentation")
+[![Downloads](https://static.pepy.tech/personalized-badge/ipsw-parser?period=total&units=none&left_color=grey&right_color=blue&left_text=Downloads)](https://pepy.tech/project/ipsw-parser)
 
 ## Overview
 
