@@ -99,3 +99,14 @@ sandbox.write_sqlite(Path("sandbox.sqlite"))
 `ipsw_parser.sandbox` also has the parts it is made of: `find_sandbox_data()` (the compiled profiles of a
 kernelcache), `decompile_collection()`, `parse_graph()` (the decision graphs) and `Query`.
 `ipsw_parser.build_identity` has `fat_slice()`, `im4p_payload()` and `aea_key()`.
+
+The profiles are decompiled with the tables of libsandbox, which each release numbers its own way: the supported
+releases are those of `ipsw_parser/sandbox/tables.py` (iOS 16.0 to 27.3). A kernelcache of another one is refused
+(`unsupported sandbox profile format`). `scripts/update_sandbox_tables.py` tells what a kernelcache lacks and adds
+a release, from an IPSW of the matching macOS:
+
+```shell
+python scripts/update_sandbox_tables.py check IPSW
+python scripts/update_sandbox_tables.py add --library MACOS_IPSW --kernel IPSW
+python scripts/update_sandbox_tables.py --help
+```

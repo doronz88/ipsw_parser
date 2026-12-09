@@ -36,7 +36,7 @@ test = ["pytest"]
 ipsw-parser = "ipsw_parser.__main__:cli"
 
 [tool.setuptools.packages.find]
-exclude = ["docs*", "tests*"]
+exclude = ["docs*", "scripts*", "tests*"]
 
 [tool.setuptools.package-data]
 ipsw_parser = ["py.typed", "sandbox/viewer.html"]
