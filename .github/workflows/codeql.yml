@@ -20,6 +20,11 @@ on:
   schedule:
     - cron: '25 3 * * 5'
 
+# A run is superseded by the one of the next commit of its branch or pull request
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   analyze:
     name: Analyze

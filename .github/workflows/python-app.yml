@@ -7,6 +7,11 @@ on:
   push:
     branches: [ '**' ]
 
+# A run is superseded by the one of the next commit of its branch or pull request
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ${{ matrix.os }}
