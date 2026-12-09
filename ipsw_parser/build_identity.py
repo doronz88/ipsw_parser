@@ -24,7 +24,7 @@ from ipsw_parser.process import ProcessExecutionError, run
 from ipsw_parser.sandbox import SandboxDecompileError, decompile_collection
 from ipsw_parser.sandbox.kernel import find_sandbox_data
 from ipsw_parser.sandbox.processes import INDEX_NAME, find_executables, index_processes, write_index
-from ipsw_parser.sandbox.report import load_graphs, write_agents
+from ipsw_parser.sandbox.report import WEBUI_NAME, load_graphs, write_agents, write_html
 
 if TYPE_CHECKING:
     from ipsw_parser.build_manifest import BuildManifest
@@ -304,7 +304,7 @@ def _decode_sandbox_profiles_using_ipsw(
 def _index_sandbox(output: Path) -> None:
     """
     Write the profile of each executable of an extraction next to the profiles of each of its kernelcaches,
-    and the notes telling how to ask about them.
+    with a page to browse their decision graphs, and the notes telling how to ask about them.
     """
     kernels = output / "Kernels"
     names = (
@@ -318,6 +318,7 @@ def _index_sandbox(output: Path) -> None:
             processes = index_processes(executables, graphs["builtin"], graphs.get("protobox"), graphs["platform"])
             (kernels / name / "sandbox").mkdir(exist_ok=True)
             write_index(kernels / name / "sandbox" / INDEX_NAME, processes)
+            write_html(kernels / name / "sandbox" / WEBUI_NAME, name, graphs)
         except (ValueError, KeyError, OSError) as e:
             # The sandbox profiles of this kernelcache are not in a format which is read
             logger.warning(f"the executables of {name} were not given their sandbox profiles: {e}")

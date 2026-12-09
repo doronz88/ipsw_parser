@@ -51,6 +51,7 @@ process(path, name, signing_identifier, profile, source, certainty, protobox): t
   executable, when the database is made from an extraction."""
 
 
+WEBUI_NAME = "sandbox-webui.htm"
 COLLECTIONS = ("builtin", "protobox", "platform")
 
 
@@ -169,6 +170,8 @@ and agents reading it.
   - `sandbox/profiles/*.sb`: its builtin sandbox profiles, decompiled. `sandbox/profiles/protobox/*.sb`: those of
     its protobox collection.
   - `sandbox/processes.json`: the profile of each executable of this tree, and how it is known (`certainty`).
+  - `sandbox/sandbox-webui.htm`: a page for a person to browse the decision graph of each operation of each
+    profile, in a browser. It is large: do not read it, ask the commands below.
 
 ## Asking what a process may do
 

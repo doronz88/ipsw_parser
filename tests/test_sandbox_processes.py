@@ -259,6 +259,7 @@ def test_an_extraction_gets_its_index_and_notes(tmp_path: Path, monkeypatch: pyt
 
     index = json.loads((tmp_path / "Kernels/kernelcache.a/sandbox/processes.json").read_text())
     assert [(p["path"], p["profile"]) for p in index["processes"]] == [("usr/libexec/daemon", "daemon")]
+    assert "daemon" in (tmp_path / "Kernels/kernelcache.a/sandbox/sandbox-webui.htm").read_text(encoding="utf-8")
     # A kernelcache whose profiles are not read has no index, which is not an error
     assert not (tmp_path / "Kernels/kernelcache.old/sandbox").exists()
     assert "Kernels/kernelcache.old/" in (tmp_path / "AGENTS.md").read_text()

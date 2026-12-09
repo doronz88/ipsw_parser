@@ -72,7 +72,8 @@ internal-build)'`, `--assume-not` and `--without FILTER` settle more of them, an
 tools. A decision a profile delegates is the one of its parent profile.
 
 `extract` also writes, for each kernelcache, `Kernels/<name>/sandbox/processes.json` (the profile of each
-executable, and how it is known), and an `AGENTS.md` at the root of the extraction describing all of this to
+executable, and how it is known), `Kernels/<name>/sandbox/sandbox-webui.htm` (the page `sb graph` writes, to
+browse the decision graphs), and an `AGENTS.md` at the root of the extraction describing all of this to
 the tools reading it.
 
 ## Python API

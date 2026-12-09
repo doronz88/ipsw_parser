@@ -32,6 +32,7 @@ Requires macOS (see [Installation](../installation.md)). It writes:
 | `Kernels/<name>/sandbox/profiles/*.sb` | Its builtin sandbox profiles, decompiled |
 | `Kernels/<name>/sandbox/profiles/protobox/*.sb` | Those of its protobox collection |
 | `Kernels/<name>/sandbox/processes.json` | The sandbox profile of each executable of the tree |
+| `Kernels/<name>/sandbox/sandbox-webui.htm` | A self-contained page to browse the decision graph of each operation of each profile (what `sb graph` writes) |
 | `Firmware/` | The firmware members of the IPSW, as they are |
 | `AGENTS.md` | Notes for the tools reading the tree: see [AGENTS.md and the skill](agents.md) |
 

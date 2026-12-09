@@ -181,6 +181,8 @@ of each profile: a test leads right when it matches and down when it does not, a
 its arguments and the chain of tests leading to it. A `delegate` decision has a button opening the same
 operation in the parent profile.
 
+`extract` writes this page for each kernelcache, as `Kernels/<name>/sandbox/sandbox-webui.htm`.
+
 ## Querying: `sb export`
 
 ```shell
