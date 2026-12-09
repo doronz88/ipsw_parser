@@ -1,3 +1,5 @@
+import base64
+import errno
 import json
 import logging
 import os
@@ -12,6 +14,8 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Callable, Optional, Union
 
 import requests
+from Crypto.Protocol import HPKE
+from Crypto.PublicKey import ECC
 from pyimg4 import IM4P  # pyright: ignore[reportMissingTypeStubs]
 from rich.progress import Progress, TaskID
 
@@ -46,6 +50,52 @@ def _fat_slice(data: bytes, arch: str) -> bytes:
         if cpu_type == CPU_TYPE_ARM64 and arch == ("arm64e" if is_arm64e else "arm64"):
             return data[offset : offset + size]
     raise ValueError(f"The FAT Mach-O has no {arch} slice.")
+
+
+def _aea_key(aea: Path, pem_db: Optional[str] = None) -> str:
+    """
+    Return the symmetric key of an Apple Encrypted Archive, base64 encoded.
+
+    Its header carries the key wrapped (HPKE) for a private key which Apple publishes at a URL also found
+    there. ``pem_db`` is the path or the URL of a JSON object of such private keys (base64 encoded PEMs) by
+    the last part of their URL, looked at before the URL itself.
+    """
+    with aea.open("rb") as f:
+        magic, _, auth_data_size = struct.unpack("<4sII", f.read(12))
+        if magic != AEA_MAGIC:
+            raise ValueError(f"{aea} is not an Apple Encrypted Archive.")
+        auth_data = f.read(auth_data_size)
+
+    # Entries of a length (its own 4 bytes included) followed by `key\0value`
+    metadata: dict[str, bytes] = {}
+    offset = 0
+    while offset < len(auth_data):
+        (size,) = struct.unpack_from("<I", auth_data, offset)
+        if size < 5:
+            raise ValueError(f"{aea} has a malformed header.")
+        key, _, value = auth_data[offset + 4 : offset + size].partition(b"\0")
+        metadata[key.decode()] = value
+        offset += size
+    response = json.loads(metadata["com.apple.wkms.fcs-response"])
+    key_url = metadata["com.apple.wkms.fcs-key-url"].decode()
+
+    pem: Optional[str] = None
+    if pem_db is not None:
+        keys = requests.get(pem_db, verify=False).json() if "://" in pem_db else json.loads(Path(pem_db).read_text())
+        key_name = key_url.rsplit("/", 1)[-1].lower()
+        pem = next((base64.b64decode(value).decode() for name, value in keys.items() if name.lower() == key_name), None)
+    if pem is None:
+        key_response = requests.get(key_url)
+        key_response.raise_for_status()
+        pem = key_response.text
+
+    # DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, AES-256-GCM: the KEM and the KDF follow the curve of the key
+    cipher = HPKE.new(
+        receiver_key=ECC.import_key(pem),
+        aead_id=HPKE.AEAD.AES256_GCM,
+        enc=base64.b64decode(response["enc-request"]),
+    )
+    return base64.b64encode(cipher.unseal(base64.b64decode(response["wrapped-key"]))).decode()
 
 
 def _start(progress: Progress, name: str, phase: str) -> TaskID:
@@ -130,15 +180,26 @@ def _extract_dmg(
             aea_dmg = str(dmg.absolute()) + ".aea"
             dmg.rename(aea_dmg)
             dmg = temp_dir / Path(aea_dmg).name.rsplit(".", 1)[0]
-            args: list[Union[str, Path]] = ["fw", "aea", aea_dmg, "-o", temp_dir]
-            if pem_db is not None:
-                pem_db_path: Union[str, Path] = pem_db
-                if "://" in pem_db:
-                    # create a local file containing it
-                    pem_db_path = temp_dir / "pem-db.json"
-                    pem_db_path.write_text(requests.get(pem_db, verify=False).text)
-                args += ["--pem-db", pem_db_path]
-            run("ipsw", *args)
+            # `aea` reports a full disk as "Authentication failed", so it is told apart here. The image
+            # is at least about as large as its archive (larger when its segments are compressed).
+            no_space = f"not enough free space in {temp_dir} to decrypt {Path(aea_dmg).name}"
+            if shutil.disk_usage(temp_dir).free < os.path.getsize(aea_dmg):
+                raise OSError(errno.ENOSPC, no_space)
+            try:
+                run(
+                    "aea",
+                    "decrypt",
+                    "-i",
+                    aea_dmg,
+                    "-o",
+                    dmg,
+                    "-key-value",
+                    f"base64:{_aea_key(Path(aea_dmg), pem_db)}",
+                )
+            except ProcessExecutionError as e:
+                if "write error" in e.stderr:
+                    raise OSError(errno.ENOSPC, no_space) from e
+                raise
 
         progress.update(task, phase="mounting")
         run("hdiutil", "attach", "-mountpoint", mnt, dmg)
