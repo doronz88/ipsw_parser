@@ -1,14 +1,24 @@
 #!/usr/bin/env python3
+import contextlib
+import dataclasses
+import json
 import logging
+import sys
+from collections.abc import Generator
 from pathlib import Path
-from typing import Annotated, Optional
+from tempfile import TemporaryDirectory
+from typing import Annotated, Any, Optional
 
 import ansilogs
 import typer
 from rich.console import Console
 from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn, TimeElapsedColumn
 
+from ipsw_parser.build_identity import _decode_sandbox_profiles  # pyright: ignore[reportPrivateUsage]
 from ipsw_parser.ipsw import IPSW
+from ipsw_parser.sandbox import Sandbox
+from ipsw_parser.sandbox.query import LIMIT, VALUE_FILTERS, Outcome, Result
+from ipsw_parser.sandbox.report import COLLECTIONS, SCHEMA_HELP
 
 ansilogs.install(logging.DEBUG)
 
@@ -101,6 +111,296 @@ def extract_sandbox_profiles(ipsw: IpswArgument, output: OutputArgument) -> None
 def device_support(ipsw: IpswArgument, pem_db: PemDbOption = None) -> None:
     """Create an Xcode DeviceSupport directory for an IPSW."""
     IPSW.create_from_path(ipsw).create_device_support(pem_db=pem_db)
+
+
+sb = typer.Typer(help="Sandbox profiles which are compiled into a kernelcache.", no_args_is_help=True)
+cli.add_typer(sb, name="sb")
+
+
+SandboxArgument = Annotated[
+    str, typer.Argument(help="An extracted IPSW (the output of `extract`), an IPSW, or a kernelcache file.")
+]
+KernelOption = Annotated[
+    Optional[str], typer.Option("--kernel", help="The kernelcache to read, when there are several.")
+]
+TypeOption = Annotated[str, typer.Option("--type", help="builtin, protobox or platform.")]
+OperationArgument = Annotated[str, typer.Argument(help="The operation, as `sb ops` names it.")]
+ValuesArgument = Annotated[
+    Optional[list[str]],
+    typer.Argument(
+        metavar="[FILTER=VALUE]...",
+        help="The value a filter tests, such as path=/private/var/tmp/x or global-name=com.apple.tccd. "
+        "Repeat a filter for the other names of the same thing (the classes an IOKit class inherits from). "
+        "The filters: " + ", ".join(sorted(VALUE_FILTERS)) + ".",
+    ),
+]
+VarOption = Annotated[
+    Optional[list[str]],
+    typer.Option("--var", metavar="NAME=VALUE", help="The value of a ${NAME} of the patterns, such as HOME."),
+]
+AssumeOption = Annotated[
+    Optional[list[str]],
+    typer.Option(
+        "--assume", metavar="ARGUMENT", help="An argument which matches: '(system-attribute internal-build)'."
+    ),
+]
+AssumeNotOption = Annotated[
+    Optional[list[str]], typer.Option("--assume-not", metavar="ARGUMENT", help="An argument which does not match.")
+]
+WithoutOption = Annotated[
+    Optional[list[str]],
+    typer.Option(
+        "--without",
+        metavar="FILTER",
+        help="The filters of this name (or starting with it) do not match: the operation has no such thing. "
+        "A lookup of a global name has no local-name nor xpc-service-name, for instance.",
+    ),
+]
+NoExtensionOption = Annotated[bool, typer.Option("--no-extension", help="The process holds no sandbox extension.")]
+NoEntitlementOption = Annotated[
+    bool, typer.Option("--no-entitlement", help="The process has none of the entitlements which are tested.")
+]
+LimitOption = Annotated[int, typer.Option("--limit", help="How many ways of reaching its decisions an answer holds.")]
+JsonOption = Annotated[bool, typer.Option("--json", help="Print JSON.")]
+
+
+@contextlib.contextmanager
+def _usage() -> Generator[None, None, None]:
+    """Report what a command was wrongly asked as a usage error."""
+    try:
+        yield
+    except (LookupError, ValueError, OSError) as e:
+        raise typer.BadParameter(str(e)) from e
+
+
+def _pairs(items: Optional[list[str]], what: str) -> list[tuple[str, str]]:
+    pairs = [tuple(item.split("=", 1)) for item in items or []]
+    for pair in pairs:
+        if len(pair) != 2:
+            raise typer.BadParameter(f"expected {what}, not {pair[0]}")
+    return pairs  # pyright: ignore[reportReturnType]
+
+
+def _values(items: Optional[list[str]]) -> dict[str, list[str]]:
+    values: dict[str, list[str]] = {}
+    for name, value in _pairs(items, "FILTER=VALUE"):
+        values.setdefault(name, []).append(value)
+    return values
+
+
+def _show_outcomes(outcomes: list[Outcome], indent: str) -> None:
+    for outcome in outcomes:
+        print(f"{indent}{' '.join([outcome.decision, *outcome.modifiers])}  [decided by {outcome.profile}]")
+        for way in outcome.conditions:
+            parts = [
+                ("" if condition.matches else "not ")
+                + condition.arguments[0]
+                + (f" (or {len(condition.arguments) - 1} more)" if len(condition.arguments) > 1 else "")
+                for condition in way
+            ]
+            print(f"{indent}  - " + (f"\n{indent}    and ".join(parts) if parts else "always"))
+        for operation, filtered in outcome.message_filters.items():
+            print(f"{indent}  message filter of {operation}:")
+            _show_outcomes(filtered, indent + "    ")
+
+
+def _show(collection: str, result: Result, limit: int) -> None:
+    print(f"{collection} profile {result.profile}, {result.operation}: {result.verdict}")
+    _show_outcomes(result.outcomes, "  ")
+    if result.truncated:
+        print(f"  ... and more than --limit {limit} ways: raise it, or tell more (FILTER=VALUE, --var, --assume)")
+
+
+def _result(collection: str, result: Result) -> dict[str, Any]:
+    return {"collection": collection, "verdict": result.verdict, **dataclasses.asdict(result)}
+
+
+@sb.command("list")
+def sb_list(target: SandboxArgument, kernel: KernelOption = None, profile_type: TypeOption = "builtin") -> None:
+    """List the sandbox profiles (--type all: those of every collection, each after its collection)."""
+    collections = COLLECTIONS if profile_type == "all" else (profile_type,)
+    if not set(collections) <= set(COLLECTIONS):
+        raise typer.BadParameter(f"--type is one of {', '.join(COLLECTIONS)}, all")
+    with _usage():
+        for collection, graph in Sandbox.open(target, kernel).graphs(collections).items():
+            for profile in graph.profiles:
+                print(profile.name if profile_type != "all" else f"{collection}\t{profile.name}")
+
+
+@sb.command("ops")
+def sb_ops(target: SandboxArgument, kernel: KernelOption = None) -> None:
+    """List the sandbox operations of the kernel."""
+    with _usage():
+        print("\n".join(Sandbox.open(target, kernel).operations))
+
+
+@sb.command("dec")
+def sb_dec(
+    target: SandboxArgument,
+    profile: Annotated[Optional[str], typer.Argument(help="The profile to decompile. All of them, if omitted.")] = None,
+    output: Annotated[
+        Optional[Path], typer.Option("-o", "--output", help="A file for one profile, a directory for all of them.")
+    ] = None,
+    kernel: KernelOption = None,
+    profile_type: TypeOption = "builtin",
+) -> None:
+    """
+    Decompile a sandbox profile into SBPL, or all of them into a directory (the protobox ones under protobox/).
+
+    What cannot be decompiled is left to `ipsw`, if it is installed.
+    """
+    with _usage(), TemporaryDirectory() as temp_dir:
+        source = Sandbox.open(target, kernel)
+        if profile_type == "platform":
+            text = source.decompile("platform", "platform")
+        else:
+            # The decoder (and ipsw, when it is left to it) reads the kernelcache from a file
+            kernel_path = Path(temp_dir) / source.name
+            kernel_path.write_bytes(source.kernel)
+            profiles = Path(temp_dir) / "profiles" if profile is not None or output is None else output
+            if profile is None and output is None:
+                raise typer.BadParameter("give a profile, or a directory for all of them with -o")
+            if profile is None or profile_type == "builtin":
+                _decode_sandbox_profiles(kernel_path, profiles)
+            if profile is None or profile_type == "protobox":
+                protobox = profiles / "protobox" if profile is None else profiles
+                _decode_sandbox_profiles(kernel_path, protobox, profile_type="protobox")
+            if profile is None:
+                return
+            if not (profiles / f"{profile}.sb").is_file():
+                raise typer.BadParameter(f"no {profile_type} profile {profile} (see `sb list`)")
+            text = (profiles / f"{profile}.sb").read_text()
+    if output is None:
+        sys.stdout.write(text)
+    else:
+        output.write_text(text)
+
+
+@sb.command("check")
+def sb_check(
+    target: SandboxArgument,
+    operation: OperationArgument,
+    values: ValuesArgument = None,
+    profile: Annotated[Optional[str], typer.Option("--profile", help="The profile to ask.")] = None,
+    process: Annotated[
+        Optional[str],
+        typer.Option(
+            "--process",
+            help="The executable to ask the profile of, by its path, name or signing identifier. "
+            "Its entitlements settle the tests about them. Needs an extracted IPSW.",
+        ),
+    ] = None,
+    kernel: KernelOption = None,
+    profile_type: TypeOption = "builtin",
+    var: VarOption = None,
+    assume: AssumeOption = None,
+    assume_not: AssumeNotOption = None,
+    no_extension: NoExtensionOption = False,
+    no_entitlement: NoEntitlementOption = False,
+    without: WithoutOption = None,
+    platform: Annotated[
+        bool, typer.Option(help="Ask the platform profile as well: it applies to every process.")
+    ] = True,
+    limit: LimitOption = LIMIT,
+    as_json: JsonOption = False,
+) -> None:
+    """
+    Tell what a profile decides about an operation, by walking its compiled rules.
+
+    The verdict is allow, deny, or conditional: each decision which can be reached is then listed with the tests
+    it depends on, which nothing given here settles. A decision which is delegated is the one of the parent profile.
+    """
+    with _usage():
+        source = Sandbox.open(target, kernel)
+        entry = source.process(process) if process is not None else None
+        answers = source.check(
+            operation,
+            _values(values),
+            profile=profile,
+            process=process,
+            collection=profile_type,
+            platform=platform,
+            variables=dict(_pairs(var, "NAME=VALUE")),
+            assume=assume or (),
+            assume_not=assume_not or (),
+            without=without or (),
+            no_extension=no_extension,
+            no_entitlement=no_entitlement,
+            limit=limit,
+        )
+    if as_json:
+        results = [_result(collection, result) for collection, result in answers.items()]
+        print(json.dumps({"kernel": source.name, "process": entry, "results": results}, indent=1))
+        return
+    for collection, result in answers.items():
+        _show(collection, result, limit)
+    if entry is not None:
+        print(f"{entry['path']}: profile {entry['profile']} ({entry['certainty']}), protobox {entry['protobox']}")
+
+
+@sb.command("who-can")
+def sb_who_can(
+    target: SandboxArgument,
+    operation: OperationArgument,
+    values: ValuesArgument = None,
+    kernel: KernelOption = None,
+    profile_type: TypeOption = "builtin",
+    var: VarOption = None,
+    assume: AssumeOption = None,
+    assume_not: AssumeNotOption = None,
+    no_extension: NoExtensionOption = False,
+    no_entitlement: NoEntitlementOption = False,
+    without: WithoutOption = None,
+    limit: LimitOption = LIMIT,
+    as_json: JsonOption = False,
+) -> None:
+    """
+    List the profiles which allow an operation, or may: a conditional one comes with the ways of being allowed.
+
+    --no-extension and --no-entitlement leave out what needs a sandbox extension or an entitlement.
+    """
+    with _usage():
+        source = Sandbox.open(target, kernel)
+        results = source.who_can(
+            operation,
+            _values(values),
+            collection=profile_type,
+            variables=dict(_pairs(var, "NAME=VALUE")),
+            assume=assume or (),
+            assume_not=assume_not or (),
+            without=without or (),
+            no_extension=no_extension,
+            no_entitlement=no_entitlement,
+            limit=limit,
+        )
+    if as_json:
+        print(json.dumps({"kernel": source.name, "results": [_result(profile_type, r) for r in results]}, indent=1))
+        return
+    for result in results:
+        print(f"{result.profile}: {result.verdict}")
+        if result.verdict != "allow":
+            _show_outcomes([outcome for outcome in result.outcomes if outcome.decision == "allow"], "  ")
+
+
+@sb.command("graph")
+def sb_graph(
+    target: SandboxArgument,
+    output: Annotated[Path, typer.Argument(help="The HTML file to write.")],
+    kernel: KernelOption = None,
+) -> None:
+    """Write a page to browse the decision graph of each operation of each profile. It needs nothing else to open."""
+    with _usage():
+        Sandbox.open(target, kernel).write_html(output)
+
+
+@sb.command("export", help="Write the decision graphs as a SQLite database.\n\n\b\n" + SCHEMA_HELP)
+def sb_export(
+    target: SandboxArgument,
+    output: Annotated[Path, typer.Argument(help="The SQLite file to write.")],
+    kernel: KernelOption = None,
+) -> None:
+    with _usage():
+        Sandbox.open(target, kernel).write_sqlite(output)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sandbox profile graph</title>
+<style>
+:root {
+  --bg: #fbfbfa; --panel: #f2f1ee; --line: #d9d7d0; --text: #1f1e1b; --dim: #77746b;
+  --node: #ffffff; --allow: #1a7f4b; --allow-bg: #e2f4ea; --deny: #b3261e; --deny-bg: #fbe6e4;
+  --other: #8a5a00; --other-bg: #fbefd2; --accent: #2f5fd0; --accent-bg: #e4ebfb; --hit: #fff1a8;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #17171a; --panel: #1f1f23; --line: #36363d; --text: #e8e6e1; --dim: #96938b;
+    --node: #26262b; --allow: #5fd093; --allow-bg: #153324; --deny: #ff8a80; --deny-bg: #3d1a18;
+    --other: #f0c060; --other-bg: #3a2d10; --accent: #8fb0ff; --accent-bg: #1f2a4a; --hit: #5c5010;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { display: grid; grid-template-columns: 230px 270px 1fr 340px; grid-template-rows: auto 1fr;
+  font: 13px/1.35 -apple-system, system-ui, sans-serif; background: var(--bg); color: var(--text); }
+header { grid-column: 1 / -1; display: flex; gap: 14px; align-items: center; padding: 7px 12px;
+  border-bottom: 1px solid var(--line); background: var(--panel); }
+header h1 { font-size: 13px; margin: 0; font-weight: 600; }
+header .dim, .dim { color: var(--dim); }
+header .spacer { flex: 1; }
+.legend { display: flex; gap: 12px; align-items: center; font-size: 12px; color: var(--dim); }
+.legend i { display: inline-block; width: 22px; border-top: 2px solid var(--allow); vertical-align: middle; margin-right: 4px; }
+.legend i.no { border-top: 2px dashed var(--deny); }
+button, input, select { font: inherit; color: inherit; background: var(--node); border: 1px solid var(--line);
+  border-radius: 5px; padding: 3px 7px; }
+button { cursor: pointer; }
+input:focus, button:focus-visible, .item:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.col { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--line); }
+.col > .head { padding: 8px; display: flex; flex-direction: column; gap: 6px; border-bottom: 1px solid var(--line); }
+.col > .head label { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--dim); }
+.list { overflow: auto; flex: 1; }
+.item { display: flex; gap: 6px; align-items: baseline; width: 100%; text-align: left; border: 0; border-radius: 0;
+  background: none; padding: 3px 9px; white-space: nowrap; }
+.item span.name { overflow: hidden; text-overflow: ellipsis; flex: 1; }
+.item:hover { background: var(--panel); }
+.item.sel { background: var(--accent-bg); color: var(--accent); font-weight: 600; }
+.badge { font-size: 11px; border-radius: 9px; padding: 0 7px; font-weight: 600; }
+.allow { color: var(--allow); background: var(--allow-bg); }
+.deny { color: var(--deny); background: var(--deny-bg); }
+.other { color: var(--other); background: var(--other-bg); }
+.cond { color: var(--dim); background: var(--panel); border: 1px solid var(--line); }
+.tabs { display: flex; gap: 4px; }
+.tabs button.sel { background: var(--accent-bg); color: var(--accent); border-color: var(--accent); }
+main { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--line); }
+main .bar { display: flex; gap: 8px; align-items: center; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+main .bar .title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#view { flex: 1; overflow: auto; position: relative; }
+#canvas { position: relative; transform-origin: 0 0; margin: 14px; }
+#canvas svg { position: absolute; left: 0; top: 0; pointer-events: none; }
+#canvas svg path { fill: none; stroke-width: 1.6; }
+#canvas svg path.m { stroke: var(--allow); }
+#canvas svg path.u { stroke: var(--deny); stroke-dasharray: 4 3; }
+#canvas svg path.dimmed { opacity: .18; }
+.n { position: absolute; height: 26px; display: flex; align-items: center; gap: 6px; padding: 0 8px;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--node); cursor: pointer;
+  font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; overflow: hidden; }
+.n b { font-weight: 600; color: var(--accent); flex: none; }
+.n span { overflow: hidden; text-overflow: ellipsis; }
+.n em { font-style: normal; color: var(--dim); flex: none; }
+.n.t { border-radius: 13px; font-weight: 600; border-color: transparent; }
+.n.ref { border-style: dashed; color: var(--dim); background: none; }
+.n.hit { background: var(--hit); }
+.n.path { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.n.dimmed { opacity: .3; }
+aside { overflow: auto; padding: 10px 12px; }
+aside h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--dim); margin: 14px 0 5px; }
+aside h2:first-child { margin-top: 0; }
+aside code, aside li { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; }
+aside ul, aside ol { margin: 0; padding-left: 18px; }
+aside li { margin: 2px 0; }
+aside .yes { color: var(--allow); } aside .no { color: var(--deny); }
+.empty { color: var(--dim); padding: 30px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Sandbox profile graph</h1><span class="dim" id="kernel"></span>
+  <span class="spacer"></span>
+  <span class="legend">
+    <span><i></i>filter matches</span><span><i class="no"></i>does not match</span>
+    <span class="badge allow">allow</span><span class="badge deny">deny</span>
+  </span>
+</header>
+<section class="col">
+  <div class="head">
+    <div class="tabs" id="blobs"></div>
+    <label for="pq">Profile</label>
+    <input id="pq" type="search" placeholder="filter profiles…">
+  </div>
+  <div class="list" id="profiles"></div>
+</section>
+<section class="col">
+  <div class="head">
+    <label for="oq">Operation</label>
+    <input id="oq" type="search" placeholder="filter operations…">
+    <label style="text-transform:none;letter-spacing:0;font-size:12px"><input type="checkbox" id="condonly"> only conditional</label>
+  </div>
+  <div class="list" id="ops"></div>
+</section>
+<main>
+  <div class="bar">
+    <button id="back" hidden>← back</button>
+    <span class="title" id="title"></span><span class="dim" id="count"></span>
+    <span class="spacer" style="flex:1"></span>
+    <input id="nq" type="search" placeholder="highlight in graph…" style="width:190px">
+    <button id="zo" aria-label="zoom out">−</button><button id="zi" aria-label="zoom in">+</button>
+  </div>
+  <div id="view"><div id="canvas"></div></div>
+</main>
+<aside id="detail"><p class="dim">Select a node to see its arguments and the conditions leading to it.</p></aside>
+<script>
+const D = /*DATA*/null;
+const $ = id => document.getElementById(id);
+const CW = 300, RH = 36, NW = 262, NH = 26;
+const S = { blob: 0, profile: 0, op: 0, root: null, zoom: 1, items: [], sel: null };
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const blob = () => D.blobs[S.blob];
+const node = i => blob().nodes[i];
+const cls = d => d === "allow" ? "allow" : d === "deny" ? "deny" : "other";
+
+function reach(root) {
+  const seen = new Set(), st = [root];
+  while (st.length) { const i = st.pop(); if (seen.has(i)) continue; seen.add(i); const n = node(i); if (n[0] === 0) st.push(n[3], n[4]); }
+  return seen.size;
+}
+// "(global-name "x")" -> "x" when the argument is just the filter applied to a value
+function short(filter, arg) {
+  const p = "(" + filter + " ";
+  return arg.startsWith(p) && arg.endsWith(")") ? arg.slice(p.length, -1) : arg;
+}
+function label(n) {
+  if (n[0] === 1) return `<span>${esc(n[1])}${n[2].length ? " " + esc(n[2].join(" ")) : ""}</span>` + (n[3].length ? `<em>+${n[3].length} message filters</em>` : "");
+  return `<b>${esc(n[1])}</b><span>${esc(short(n[1], n[2][0] || ""))}</span>` + (n[2].length > 1 ? `<em>+${n[2].length - 1}</em>` : "");
+}
+
+// A filter leads right when it matches and down when it does not. A node which was already drawn is referred to.
+function layout(root) {
+  const items = [], placed = new Map();
+  let row = 0;
+  const stack = [{ i: root, col: 0, parent: null, kind: null }];
+  while (stack.length) {
+    const f = stack.pop();
+    if (f.kind === "u") row++;
+    const n = node(f.i), it = { i: f.i, col: f.col, row, parent: f.parent, kind: f.kind, n };
+    items.push(it);
+    if (n[0] === 1) continue;
+    if (placed.has(f.i)) { it.ref = placed.get(f.i); continue; }
+    placed.set(f.i, it);
+    stack.push({ i: n[4], col: f.col, parent: it, kind: "u" }, { i: n[3], col: f.col + 1, parent: it, kind: "m" });
+  }
+  return items;
+}
+
+function draw() {
+  const root = S.root ?? blob().profiles[S.profile][3][S.op];
+  const items = S.items = layout(root);
+  S.sel = null;
+  const w = (Math.max(...items.map(t => t.col)) + 1) * CW, h = (items[items.length - 1].row + 1) * RH;
+  let paths = "", html = "";
+  items.forEach((t, k) => {
+    t.k = k;
+    const x = t.col * CW, y = t.row * RH;
+    if (t.parent) {
+      const px = t.parent.col * CW, py = t.parent.row * RH;
+      paths += t.kind === "m"
+        ? `<path class="m" data-k="${k}" d="M${px + NW} ${py + NH / 2}H${x}"/>`
+        : `<path class="u" data-k="${k}" d="M${px + 14} ${py + NH}V${y}"/>`;
+    }
+    const kind = t.n[0] === 1 ? "t " + cls(t.n[1]) : t.ref ? "ref" : "";
+    html += `<div class="n ${kind}" tabindex="0" data-k="${k}" style="left:${x}px;top:${y}px;max-width:${NW}px">${t.ref ? "<em>↪ same as</em>" : ""}${label(t.n)}</div>`;
+  });
+  const c = $("canvas");
+  c.style.width = w + "px"; c.style.height = h + "px";
+  c.innerHTML = `<svg width="${w}" height="${h}">${paths}</svg>` + html;
+  const p = blob().profiles[S.profile];
+  $("title").textContent = `${p[0]} · ${blob().operations[S.op]}` + (S.root != null ? " · message filter" : "");
+  $("count").textContent = `${items.filter(t => t.n[0] === 0 && !t.ref).length} filters`;
+  $("back").hidden = S.root == null;
+  $("view").scrollTo(0, 0);
+  highlight();
+  detailProfile();
+}
+
+function detailProfile() {
+  const p = blob().profiles[S.profile];
+  $("detail").innerHTML = `<h2>Profile</h2><code>${esc(p[0])}</code>` +
+    (p[1] ? `<h2>Parent</h2><code>${esc(p[1])}</code>` : "") +
+    (p[2].length ? `<h2>Enabled flags</h2><ul>${p[2].map(f => `<li>${esc(f)}</li>`).join("")}</ul>` : "") +
+    `<p class="dim">Select a node to see its arguments and the conditions leading to it.</p>`;
+}
+
+function select(k) {
+  const t = S.items[k], chain = [];
+  for (let a = t; a.parent; a = a.parent) chain.unshift(a);
+  const on = new Set([0, ...chain.map(a => a.k)]);
+  document.querySelectorAll("#canvas .n").forEach(e => { const o = on.has(+e.dataset.k); e.classList.toggle("path", o); e.classList.toggle("dimmed", !o); });
+  document.querySelectorAll("#canvas path").forEach(e => e.classList.toggle("dimmed", !on.has(+e.dataset.k)));
+  const n = t.n;
+  let h = `<h2>Node #${t.i}</h2>`;
+  if (n[0] === 1) {
+    h += `<span class="badge ${cls(n[1])}">${esc(n[1])}</span> <code>${esc(n[2].join(" "))}</code>`;
+    if (n[3].length) h += `<h2>Message filters</h2><ul>${n[3].map(([op, r]) => `<li><button data-root="${r}">${esc(op)}</button></li>`).join("")}</ul>`;
+    const parent = blob().profiles[S.profile][1];
+    if (n[1] === "delegate" && parent) h += `<p class="dim">The parent profile decides.</p><p><button data-parent="${esc(parent)}">Open ${esc(blob().operations[S.op])} in ${esc(parent)}</button></p>`;
+  } else {
+    h += `<code>${esc(n[1])}</code> <span class="dim">matches any of ${n[2].length}</span><ul>${n[2].map(a => `<li>${esc(a)}</li>`).join("")}</ul>`;
+    if (t.ref) h += `<p><button data-goto="${t.ref.k}">Go to where it is drawn</button></p>`;
+  }
+  h += `<h2>Reached when</h2>` + (chain.length ? `<ol>${chain.map(a => {
+    const f = a.parent.n, more = f[2].length > 1 ? ` <span class="dim">(or ${f[2].length - 1} more)</span>` : "";
+    return `<li><span class="${a.kind === "m" ? "yes" : "no"}">${a.kind === "m" ? "matches" : "does not match"}</span> ${esc(f[2][0] || f[1])}${more}</li>`;
+  }).join("")}</ol>` : `<p class="dim">Always: this is where the operation starts.</p>`);
+  $("detail").innerHTML = h;
+  S.sel = k;
+}
+
+function highlight() {
+  const q = $("nq").value.toLowerCase();
+  document.querySelectorAll("#canvas .n").forEach(e => {
+    const n = S.items[+e.dataset.k].n;
+    e.classList.toggle("hit", !!q && (n[0] === 1 ? n[1] + n[2].join(" ") : n[1] + " " + n[2].join(" ")).toLowerCase().includes(q));
+  });
+}
+
+function drawBlobs() {
+  $("blobs").innerHTML = D.blobs.map((b, i) => `<button data-blob="${i}" class="${i === S.blob ? "sel" : ""}">${b.label}</button>`).join("");
+}
+function drawProfiles() {
+  const q = $("pq").value.toLowerCase();
+  $("profiles").innerHTML = blob().profiles.map((p, i) => p[0].toLowerCase().includes(q)
+    ? `<button class="item ${i === S.profile ? "sel" : ""}" data-profile="${i}"><span class="name">${esc(p[0])}</span></button>` : "").join("")
+    || `<div class="empty">No profile matches.</div>`;
+}
+function drawOps() {
+  const q = $("oq").value.toLowerCase(), only = $("condonly").checked, roots = blob().profiles[S.profile][3];
+  $("ops").innerHTML = blob().operations.map((op, i) => {
+    const n = node(roots[i]);
+    if (!op.toLowerCase().includes(q) || (only && n[0] === 1)) return "";
+    const badge = n[0] === 1 ? `<span class="badge ${cls(n[1])}">${esc(n[1])}</span>` : `<span class="badge cond">${reach(roots[i])}</span>`;
+    return `<button class="item ${i === S.op ? "sel" : ""}" data-op="${i}"><span class="name">${esc(op)}</span>${badge}</button>`;
+  }).join("") || `<div class="empty">No operation matches.</div>`;
+}
+function go(change) {
+  Object.assign(S, { root: null }, change);
+  location.hash = [blob().label, blob().profiles[S.profile][0], blob().operations[S.op]].map(encodeURIComponent).join("/");
+  drawBlobs(); drawProfiles(); drawOps(); draw();
+  document.querySelector("#profiles .sel")?.scrollIntoView({ block: "nearest" });
+  document.querySelector("#ops .sel")?.scrollIntoView({ block: "nearest" });
+}
+// The operation with the largest graph is the most interesting one to open a profile on
+function biggest(profile) {
+  const roots = blob().profiles[profile][3];
+  let best = 0, size = 0;
+  roots.forEach((r, i) => { const s = reach(r); if (s > size) { size = s; best = i; } });
+  return best;
+}
+
+document.addEventListener("click", e => {
+  const t = e.target.closest("[data-blob],[data-profile],[data-op],[data-k],[data-root],[data-goto],[data-parent]");
+  if (!t) return;
+  const d = t.dataset;
+  if (d.blob != null) { S.blob = +d.blob; go({ profile: 0, op: biggest(0) }); }
+  else if (d.parent != null) { const i = blob().profiles.findIndex(p => p[0] === d.parent); if (i >= 0) go({ profile: i }); }
+  else if (d.profile != null) go({ profile: +d.profile });
+  else if (d.op != null) go({ op: +d.op });
+  else if (d.root != null) { S.root = +d.root; draw(); }
+  else if (d.goto != null) { select(+d.goto); document.querySelector(`#canvas .n[data-k="${d.goto}"]`).scrollIntoView({ block: "center", inline: "center" }); }
+  else if (d.k != null && t.classList.contains("n")) select(+d.k);
+});
+document.addEventListener("keydown", e => { if (e.key === "Enter" && e.target.classList?.contains("n")) select(+e.target.dataset.k); });
+$("pq").oninput = drawProfiles;
+$("oq").oninput = $("condonly").onchange = drawOps;
+$("nq").oninput = highlight;
+$("back").onclick = () => { S.root = null; draw(); };
+const zoom = f => { S.zoom = Math.min(2, Math.max(.3, S.zoom * f)); $("canvas").style.zoom = S.zoom; };
+$("zi").onclick = () => zoom(1.2); $("zo").onclick = () => zoom(1 / 1.2);
+
+$("kernel").textContent = D.kernel;
+const [hb, hp, ho] = location.hash.slice(1).split("/").map(decodeURIComponent);
+S.blob = Math.max(0, D.blobs.findIndex(b => b.label === hb));
+const find = name => blob().profiles.findIndex(p => p[0] === name);
+const profile = Math.max(0, find(hp));
+const op = blob().operations.indexOf(ho);
+go({ profile, op: op >= 0 ? op : biggest(profile) });
+</script>
+</body>
+</html>

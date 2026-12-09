@@ -1,0 +1,147 @@
+site_name: ipsw-parser
+site_description: Python 3 utility for parsing and extracting data from IPSW, and for asking the sandbox profiles of its kernelcache
+site_url: https://doronz88.github.io/ipsw_parser/
+repo_url: https://github.com/doronz88/ipsw_parser
+repo_name: doronz88/ipsw_parser
+edit_uri: edit/master/docs/
+copyright: Licensed under GPL-3.0-or-later
+
+theme:
+  name: material
+  custom_dir: overrides
+  logo: assets/logo.svg
+  favicon: assets/logo.svg
+  icon:
+    repo: fontawesome/brands/github
+  features:
+    - navigation.instant
+    - navigation.tracking
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.action.edit
+    - toc.follow
+  font:
+    text: Inter
+    code: JetBrains Mono
+  palette:
+    - media: "(prefers-color-scheme)"
+      toggle:
+        icon: material/brightness-auto
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: black
+      accent: indigo
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: black
+      accent: indigo
+      toggle:
+        icon: material/brightness-4
+        name: Switch to system preference
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [.]
+          options:
+            docstring_style: sphinx
+            show_root_heading: true
+            show_source: true
+            show_signature_annotations: true
+            separate_signature: true
+            members_order: source
+            filters: ["!^_"]
+            heading_level: 2
+  # Emit /llms.txt and /llms-full.txt for LLM agents (llmstxt.org convention)
+  - llmstxt:
+      markdown_description: >-
+        Python 3 utility for parsing and extracting data from IPSW; it also decompiles the sandbox
+        profiles of a kernelcache and answers what they allow. Ships a CLI and a Python API.
+      full_output: llms-full.txt
+      sections:
+        Getting started:
+          - index.md
+          - installation.md
+        Guides:
+          - guides/extract.md
+          - guides/sandbox.md
+          - guides/python-api.md
+          - guides/agents.md
+          - guides/maintaining-tables.md
+        Internals:
+          - internals/ipsw.md
+          - internals/build-manifest.md
+          - internals/images.md
+          - internals/kernelcache.md
+          - internals/dyld-shared-cache.md
+          - internals/firmware.md
+          - internals/sandbox-overview.md
+          - internals/sandbox-format.md
+          - internals/sandbox-decompiler.md
+          - internals/sandbox-queries.md
+        API reference:
+          - api/index.md
+          - api/ipsw.md
+          - api/extraction.md
+          - api/sandbox.md
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.details
+
+hooks:
+  - docs/_hooks/gen_cli_reference.py
+
+nav:
+  - Home: index.md
+  - Installation: installation.md
+  - Guides:
+      - Extracting an IPSW: guides/extract.md
+      - Sandbox profiles: guides/sandbox.md
+      - Python API: guides/python-api.md
+      - AGENTS.md and the skill: guides/agents.md
+      - Maintaining the sandbox tables: guides/maintaining-tables.md
+  - CLI Reference: cli.md
+  - Internals:
+      - The IPSW: internals/ipsw.md
+      - The build manifest: internals/build-manifest.md
+      - Disk images: internals/images.md
+      - The kernelcache: internals/kernelcache.md
+      - The dyld shared cache: internals/dyld-shared-cache.md
+      - Firmware: internals/firmware.md
+      - Sandbox overview: internals/sandbox-overview.md
+      - Compiled profile format: internals/sandbox-format.md
+      - The decompiler: internals/sandbox-decompiler.md
+      - Answering queries: internals/sandbox-queries.md
+  - Python API Reference:
+      - Overview: api/index.md
+      - IPSW and its manifest: api/ipsw.md
+      - Extraction: api/extraction.md
+      - Sandbox: api/sandbox.md

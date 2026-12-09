@@ -1,3 +1,6 @@
+import hashlib
+import struct
+import sys
 from pathlib import Path
 
 import pytest
@@ -21,13 +24,9 @@ def _create(root: Path, path: str) -> Path:
 
 @pytest.fixture
 def commands(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
+    """The (cache, output) pairs given to the extractor."""
     commands: list[tuple[str, ...]] = []
-
-    def run(*argv: object) -> str:
-        commands.append(tuple(str(arg) for arg in argv))
-        return ""
-
-    monkeypatch.setattr(dsc, "run", run)
+    monkeypatch.setattr(dsc, "_extract_images", lambda *args: commands.append(tuple(str(arg) for arg in args)))
     return commands
 
 
@@ -36,7 +35,7 @@ def test_split_dsc_finds_the_cache(tmp_path: Path, commands: list[tuple[str, ...
     cache = _create(tmp_path, path)
 
     assert dsc.split_dsc(tmp_path) == [cache]
-    assert commands == [("ipsw", "dyld", "split", str(cache), "-o", str(tmp_path))]
+    assert commands == [(str(cache), str(tmp_path))]
 
 
 @pytest.mark.parametrize("path", [SYSTEM_DSC, SUFFIXED_DSC])
@@ -46,7 +45,7 @@ def test_split_dsc_splits_only_the_main_cache_file(tmp_path: Path, commands: lis
         _create(tmp_path, path + extension)
 
     assert dsc.split_dsc(tmp_path) == [cache]
-    assert commands == [("ipsw", "dyld", "split", str(cache), "-o", str(tmp_path))]
+    assert commands == [(str(cache), str(tmp_path))]
 
 
 def test_split_dsc_splits_every_architecture(tmp_path: Path, commands: list[tuple[str, ...]]) -> None:
@@ -63,23 +62,86 @@ def test_split_dsc_ignores_subcaches_without_their_main_cache(tmp_path: Path, co
     assert commands == []
 
 
-def test_split_dsc_extracts_a_cache_the_splitter_refuses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    cache = _create(tmp_path, CRYPTEX_DSC)
-    commands: list[tuple[str, ...]] = []
+def _create_signed(root: Path, path: str, pages: bytes = b"A" * 0x1800, page_shift: int = 12) -> Path:
+    """Create a cache file whose code signature holds a SHA-1 and a SHA-256 directory of its pages."""
+    slots = -(-len(pages) // (1 << page_shift))
+    directories = [(hash_type, hashlib.new(name)) for hash_type, name in ((1, "sha1"), (2, "sha256"))]
+    signature_size = 12 + sum(8 + 40 + slots * digest.digest_size for _, digest in directories)
+    header = b"dyld_v1  arm64e\0".ljust(0x28, b"\0") + struct.pack("<2Q", len(pages), signature_size)
+    pages = header + pages[len(header) :]
+    blobs = b""
+    index = b""
+    for hash_type, digest in directories:
+        hashes = b"".join(
+            hashlib.new(digest.name, pages[slot << page_shift : (slot + 1) << page_shift]).digest()
+            for slot in range(slots)
+        )
+        index += struct.pack(">2I", 0, 12 + 8 * len(directories) + len(blobs))
+        # A CS_CodeDirectory up to its pageSize, followed by its hashes
+        fields = (40 + len(hashes), 0, 0, 40, 0, 0, slots, len(pages), digest.digest_size, hash_type, 0, page_shift)
+        blobs += struct.pack(">9I4B", 0xFADE0C02, *fields)
+        blobs += hashes
+    file = _create(root, path)
+    file.write_bytes(pages + struct.pack(">3I", 0xFADE0CC0, signature_size, len(directories)) + index + blobs)
+    return file
 
-    def run(*argv: object) -> str:
-        commands.append(tuple(str(arg) for arg in argv))
-        if argv[2] == "split":
-            raise ProcessExecutionError(list(commands[-1]), 1, "", "code signature for page 0 is incorrect")
-        return ""
 
-    monkeypatch.setattr(dsc, "run", run)
+def test_resign_replaces_the_hashes_of_the_patched_pages_only(tmp_path: Path) -> None:
+    cache = _create_signed(tmp_path, SYSTEM_DSC)
+    signed = cache.read_bytes()
+    assert dsc._resign(cache) == 0
+    assert cache.read_bytes() == signed
+
+    # The second page, which is a partial one
+    patched = bytearray(signed)
+    patched[0x1400] ^= 0xFF
+    cache.write_bytes(patched)
+
+    # Once in each code directory
+    assert dsc._resign(cache) == 2
+    assert dsc._resign(cache) == 0
+    resigned = cache.read_bytes()
+    assert resigned[:0x1800] == patched[:0x1800]
+    assert resigned != patched
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="a cache is cloned and split on macOS only")
+def test_split_dsc_splits_a_resigned_copy_of_a_cache_the_splitter_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = _create_signed(tmp_path, CRYPTEX_DSC)
+    subcache = _create_signed(tmp_path, CRYPTEX_DSC + ".01")
+    patched = bytearray(subcache.read_bytes())
+    patched[0x400] ^= 0xFF
+    subcache.write_bytes(patched)
+    caches: list[Path] = []
+
+    def extract_images(cache: Path, output: Path) -> None:
+        caches.append(cache)
+        if cache.with_name(subcache.name).read_bytes() == patched:
+            raise ProcessExecutionError([], 255, "", "code signature for page 0 is incorrect")
+
+    monkeypatch.setattr(dsc, "_extract_images", extract_images)
 
     assert dsc.split_dsc(tmp_path) == [cache]
-    assert commands == [
-        ("ipsw", "dyld", "split", str(cache), "-o", str(tmp_path)),
-        ("ipsw", "dyld", "extract", str(cache), "--all", "--output", str(tmp_path)),
-    ]
+    # The copy is gone, and the cache itself was left as it is
+    assert [cache, cache.parent] == [caches[0], caches[1].parent.parent]
+    assert sorted(cache.parent.iterdir()) == [cache, subcache]
+    assert subcache.read_bytes() == patched
+
+
+def test_split_dsc_fails_for_a_refused_cache_whose_signature_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _create_signed(tmp_path, CRYPTEX_DSC)
+
+    def extract_images(cache: Path, output: Path) -> None:
+        raise ProcessExecutionError([], 255, "", "unrecognized dyld shared cache magic")
+
+    monkeypatch.setattr(dsc, "_extract_images", extract_images)
+
+    with pytest.raises(ProcessExecutionError):
+        dsc.split_dsc(tmp_path)
 
 
 @pytest.mark.parametrize("path", [CRYPTEX_DSC, CRYPTEX_SYMLINK_DSC, SUFFIXED_DSC])

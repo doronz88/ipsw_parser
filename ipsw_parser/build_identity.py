@@ -1,9 +1,13 @@
+import base64
+import errno
 import json
 import logging
 import os
 import shutil
+import struct
 from collections import UserDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import suppress
 from functools import cached_property
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,6 +21,10 @@ from ipsw_parser.archive import Archive
 from ipsw_parser.component import Component, SupportsPathByEntry
 from ipsw_parser.dsc import DSC_DIRECTORIES, find_dsc, split_dsc
 from ipsw_parser.process import ProcessExecutionError, run
+from ipsw_parser.sandbox import SandboxDecompileError, decompile_collection
+from ipsw_parser.sandbox.kernel import find_sandbox_data
+from ipsw_parser.sandbox.processes import INDEX_NAME, find_executables, index_processes, write_index
+from ipsw_parser.sandbox.report import WEBUI_NAME, load_graphs, write_agents, write_html
 
 if TYPE_CHECKING:
     from ipsw_parser.build_manifest import BuildManifest
@@ -24,6 +32,76 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 AEA_MAGIC = b"AEA1"
+CPU_TYPE_ARM64 = 0x0100000C
+CPU_SUBTYPE_ARM64E = 2
+
+
+def fat_slice(data: bytes, arch: str) -> bytes:
+    """
+    Return the ``arch`` (arm64 or arm64e) slice of a FAT Mach-O. A thin one is returned as it is.
+
+    :raises ValueError: if the FAT Mach-O has no such slice.
+    """
+    fat_arch = {b"\xca\xfe\xba\xbe": ">IIII4x", b"\xca\xfe\xba\xbf": ">IIQQ8x"}.get(data[:4])
+    if fat_arch is None:
+        return data
+    (count,) = struct.unpack_from(">I", data, 4)
+    for i in range(count):
+        cpu_type, cpu_subtype, offset, size = struct.unpack_from(fat_arch, data, 8 + i * struct.calcsize(fat_arch))
+        is_arm64e = cpu_subtype & 0xFFFFFF == CPU_SUBTYPE_ARM64E
+        if cpu_type == CPU_TYPE_ARM64 and arch == ("arm64e" if is_arm64e else "arm64"):
+            return data[offset : offset + size]
+    raise ValueError(f"The FAT Mach-O has no {arch} slice.")
+
+
+def aea_key(aea: Path, pem_db: Optional[str] = None) -> str:
+    """
+    Return the symmetric key of an Apple Encrypted Archive, base64 encoded.
+
+    Its header carries the key wrapped (HPKE) for a private key which Apple publishes at a URL also found
+    there. ``pem_db`` is the path or the URL of a JSON object of such private keys (base64 encoded PEMs) by
+    the last part of their URL, looked at before the URL itself.
+    """
+    # Not at the top: it takes over 10 ms to import, for a key which few of the users of this module unwrap
+    from Crypto.Protocol import HPKE
+    from Crypto.PublicKey import ECC
+
+    with aea.open("rb") as f:
+        magic, _, auth_data_size = struct.unpack("<4sII", f.read(12))
+        if magic != AEA_MAGIC:
+            raise ValueError(f"{aea} is not an Apple Encrypted Archive.")
+        auth_data = f.read(auth_data_size)
+
+    # Entries of a length (its own 4 bytes included) followed by `key\0value`
+    metadata: dict[str, bytes] = {}
+    offset = 0
+    while offset < len(auth_data):
+        (size,) = struct.unpack_from("<I", auth_data, offset)
+        if size < 5:
+            raise ValueError(f"{aea} has a malformed header.")
+        key, _, value = auth_data[offset + 4 : offset + size].partition(b"\0")
+        metadata[key.decode()] = value
+        offset += size
+    response = json.loads(metadata["com.apple.wkms.fcs-response"])
+    key_url = metadata["com.apple.wkms.fcs-key-url"].decode()
+
+    pem: Optional[str] = None
+    if pem_db is not None:
+        keys = requests.get(pem_db, verify=False).json() if "://" in pem_db else json.loads(Path(pem_db).read_text())
+        key_name = key_url.rsplit("/", 1)[-1].lower()
+        pem = next((base64.b64decode(value).decode() for name, value in keys.items() if name.lower() == key_name), None)
+    if pem is None:
+        key_response = requests.get(key_url)
+        key_response.raise_for_status()
+        pem = key_response.text
+
+    # DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, AES-256-GCM: the KEM and the KDF follow the curve of the key
+    cipher = HPKE.new(
+        receiver_key=ECC.import_key(pem),
+        aead_id=HPKE.AEAD.AES256_GCM,
+        enc=base64.b64decode(response["enc-request"]),
+    )
+    return base64.b64encode(cipher.unseal(base64.b64decode(response["wrapped-key"]))).decode()
 
 
 def _start(progress: Progress, name: str, phase: str) -> TaskID:
@@ -108,15 +186,26 @@ def _extract_dmg(
             aea_dmg = str(dmg.absolute()) + ".aea"
             dmg.rename(aea_dmg)
             dmg = temp_dir / Path(aea_dmg).name.rsplit(".", 1)[0]
-            args: list[Union[str, Path]] = ["fw", "aea", aea_dmg, "-o", temp_dir]
-            if pem_db is not None:
-                pem_db_path: Union[str, Path] = pem_db
-                if "://" in pem_db:
-                    # create a local file containing it
-                    pem_db_path = temp_dir / "pem-db.json"
-                    pem_db_path.write_text(requests.get(pem_db, verify=False).text)
-                args += ["--pem-db", pem_db_path]
-            run("ipsw", *args)
+            # `aea` reports a full disk as "Authentication failed", so it is told apart here. The image
+            # is at least about as large as its archive (larger when its segments are compressed).
+            no_space = f"not enough free space in {temp_dir} to decrypt {Path(aea_dmg).name}"
+            if shutil.disk_usage(temp_dir).free < os.path.getsize(aea_dmg):
+                raise OSError(errno.ENOSPC, no_space)
+            try:
+                run(
+                    "aea",
+                    "decrypt",
+                    "-i",
+                    aea_dmg,
+                    "-o",
+                    dmg,
+                    "-key-value",
+                    f"base64:{aea_key(Path(aea_dmg), pem_db)}",
+                )
+            except ProcessExecutionError as e:
+                if "write error" in e.stderr:
+                    raise OSError(errno.ENOSPC, no_space) from e
+                raise
 
         progress.update(task, phase="mounting")
         run("hdiutil", "attach", "-mountpoint", mnt, dmg)
@@ -133,27 +222,58 @@ def _extract_dmg(
 
 
 def _decode_sandbox_profiles(kernel_output: Path, output: Path, profile_type: Optional[str] = None) -> None:
+    """
+    Decompile the sandbox profiles of a kernelcache, each into a file of its own.
+
+    What cannot be decompiled (a kernelcache in a format which is not supported, or one of its profiles) is
+    left to `ipsw`, if it is installed.
+    """
+    output.mkdir(exist_ok=True, parents=True)
+    failed: dict[str, SandboxDecompileError] = {}
+    try:
+        data = find_sandbox_data(kernel_output.read_bytes())
+        blob = data.protobox if profile_type == "protobox" else data.collection
+        profiles = decompile_collection(blob, data.operations, failed) if blob else {}
+    except ValueError as e:
+        if shutil.which("ipsw") is None:
+            raise
+        logger.warning(f"decoding the sandbox profiles of {kernel_output.name} using ipsw: {e}")
+        _decode_sandbox_profiles_using_ipsw(kernel_output, output, profile_type)
+        return
+    for name, sbpl in profiles.items():
+        # Not with_suffix(): it would cut a dotted name short, and com.apple.cloudd would share
+        # com.apple.sb with every other com.apple.* profile
+        (output / f"{name}.sb").write_text(sbpl)
+    if failed and shutil.which("ipsw") is not None:
+        _decode_sandbox_profiles_using_ipsw(kernel_output, output, profile_type, list(failed))
+
+
+def _decode_sandbox_profiles_using_ipsw(
+    kernel_output: Path, output: Path, profile_type: Optional[str] = None, names: Optional[list[str]] = None
+) -> None:
+    """Decode the sandbox profiles of a kernelcache (only those of ``names``, if given) using `ipsw`."""
     args: list[Union[str, Path]] = ["sb", "list", kernel_output]
     if profile_type is not None:
         args += ["--type", profile_type]
 
     output.mkdir(exist_ok=True, parents=True)
 
-    # One process decoding every profile parses the kernelcache once, instead of once per profile
-    batch_args: list[Union[str, Path]] = ["sb", "dec", kernel_output, "--format", "json"]
-    if profile_type is not None:
-        batch_args += ["--type", profile_type]
-    try:
-        profiles = json.loads(run("ipsw", *batch_args))
-    except (ProcessExecutionError, ValueError) as e:
-        logger.warning(f"failed to decode the sandbox profiles at once, decoding them one by one: {e}")
-    else:
-        for profile in profiles:
-            # Not with_suffix(): see decode_worker
-            (output / f"{profile['name']}.sb").write_text(profile["sbpl"])
-        return
+    if names is None:
+        # One process decoding every profile parses the kernelcache once, instead of once per profile
+        batch_args: list[Union[str, Path]] = ["sb", "dec", kernel_output, "--format", "json"]
+        if profile_type is not None:
+            batch_args += ["--type", profile_type]
+        try:
+            profiles = json.loads(run("ipsw", *batch_args))
+        except (ProcessExecutionError, ValueError) as e:
+            logger.warning(f"failed to decode the sandbox profiles at once, decoding them one by one: {e}")
+        else:
+            for profile in profiles:
+                # Not with_suffix(): see decode_worker
+                (output / f"{profile['name']}.sb").write_text(profile["sbpl"])
+            return
 
-    profile_names = run("ipsw", *args).splitlines()
+    profile_names = names or run("ipsw", *args).splitlines()
 
     def decode_worker(profile_name: str) -> None:
         # Not with_suffix(): it would cut a dotted name short, and com.apple.cloudd would share
@@ -181,6 +301,30 @@ def _decode_sandbox_profiles(kernel_output: Path, output: Path, profile_type: Op
             future.result()
 
 
+def _index_sandbox(output: Path) -> None:
+    """
+    Write the profile of each executable of an extraction next to the profiles of each of its kernelcaches,
+    with a page to browse their decision graphs, and the notes telling how to ask about them.
+    """
+    kernels = output / "Kernels"
+    names = (
+        sorted(entry.name for entry in kernels.iterdir() if (entry / entry.name).is_file()) if kernels.is_dir() else []
+    )
+    executables = None
+    for name in names:
+        try:
+            graphs = load_graphs(find_sandbox_data((kernels / name / name).read_bytes()))
+            executables = find_executables(output) if executables is None else executables
+            processes = index_processes(executables, graphs["builtin"], graphs.get("protobox"), graphs["platform"])
+            (kernels / name / "sandbox").mkdir(exist_ok=True)
+            write_index(kernels / name / "sandbox" / INDEX_NAME, processes)
+            write_html(kernels / name / "sandbox" / WEBUI_NAME, name, graphs)
+        except (ValueError, KeyError, OSError) as e:
+            # The sandbox profiles of this kernelcache are not in a format which is read
+            logger.warning(f"the executables of {name} were not given their sandbox profiles: {e}")
+    write_agents(output, names)
+
+
 def _extract_kernelcache(build_identity: "BuildIdentity", output: Path) -> Path:
     kernel_component = build_identity.get_component("KernelCache")
     kernel_path = Path(kernel_component.path)
@@ -188,18 +332,16 @@ def _extract_kernelcache(build_identity: "BuildIdentity", output: Path) -> Path:
     output.mkdir(parents=True, exist_ok=True)
 
     logger.info(f"extracting kernel into: {kernel_output}")
-    kernel_output.write_bytes(_im4p_payload(kernel_component.data))
-    try:
-        # In case the kernel is a FAT image, extract the arm64 macho
-        run("ipsw", "macho", "lipo", "-a", "arm64", kernel_output)
-        next(iter(kernel_output.parent.glob("*.arm64"))).rename(kernel_output)
-    except ProcessExecutionError:
-        pass
+    payload = im4p_payload(kernel_component.data)
+    # In case the kernel is a FAT image, extract the arm64 macho
+    with suppress(ValueError):
+        payload = fat_slice(payload, "arm64")
+    kernel_output.write_bytes(payload)
 
     return kernel_output
 
 
-def _kernel_identities(build_identity: "BuildIdentity") -> list["BuildIdentity"]:
+def kernel_identities(build_identity: "BuildIdentity") -> list["BuildIdentity"]:
     """
     Return a build identity for each kernelcache of the IPSW.
 
@@ -212,7 +354,7 @@ def _kernel_identities(build_identity: "BuildIdentity") -> list["BuildIdentity"]
     return list(kernels.values())
 
 
-def _im4p_payload(data: bytes) -> bytes:
+def im4p_payload(data: bytes) -> bytes:
     """Return the decompressed payload of an IM4P."""
     payload = IM4P(data).payload
     if payload is None:
@@ -296,15 +438,8 @@ class BuildIdentity(UserDict[str, Any]):
 
     def get_kernelcache_payload(self, arch: Optional[str] = None) -> bytes:
         """Return the decompressed kernelcache payload, optionally sliced by arch."""
-        payload = _im4p_payload(self.build_manifest.build_identities[0].get_component("KernelCache").data)
-        if arch is None:
-            return payload
-
-        with TemporaryDirectory() as temp_dir:
-            kernel_output = Path(temp_dir) / "kernel"
-            kernel_output.write_bytes(payload)
-            run("ipsw", "macho", "lipo", "-a", arch, kernel_output)
-            return Path(next(kernel_output.parent.glob(f"*.{arch}"))).read_bytes()
+        payload = im4p_payload(self.build_manifest.build_identities[0].get_component("KernelCache").data)
+        return payload if arch is None else fat_slice(payload, arch)
 
     def extract_sandbox_profiles(self, output: Path) -> None:
         """Decode the normal and protobox sandbox profiles of every kernelcache into a directory of its own."""
@@ -317,7 +452,7 @@ class BuildIdentity(UserDict[str, Any]):
                 _decode_sandbox_profiles(kernel_output, profiles / "protobox", profile_type="protobox")
 
         with ThreadPoolExecutor() as executor:
-            list(executor.map(decode, _kernel_identities(self)))
+            list(executor.map(decode, kernel_identities(self)))
 
     def extract(self, output: Path, pem_db: Optional[str] = None, progress: Optional[Progress] = None) -> None:
         """
@@ -357,11 +492,11 @@ class BuildIdentity(UserDict[str, Any]):
             logger.info(f"decoding sandbox profiles into: {sandbox_profiles}")
             try:
                 _decode_sandbox_profiles(kernel_output, sandbox_profiles)
-            except ProcessExecutionError as e:
+            except (ProcessExecutionError, ValueError) as e:
                 logger.error("Failed to extract sandbox profiles: %s", e)
             try:
                 _decode_sandbox_profiles(kernel_output, sandbox_profiles / "protobox", profile_type="protobox")
-            except (ProcessExecutionError, FileNotFoundError, OSError) as e:
+            except (ProcessExecutionError, ValueError, OSError) as e:
                 logger.error("Failed to extract sandbox profiles: %s", e)
             _done(progress, task)
 
@@ -379,9 +514,12 @@ class BuildIdentity(UserDict[str, Any]):
         # The images and the kernelcaches don't depend on each other, and each of them is mostly
         # waiting for an external tool
         with ThreadPoolExecutor() as executor:
-            jobs = [executor.submit(extract_kernel, identity) for identity in _kernel_identities(self)]
+            jobs = [executor.submit(extract_kernel, identity) for identity in kernel_identities(self)]
             jobs += [executor.submit(extract_image, name, *image) for name, image in images.items()]
             for job in jobs:
                 job.result()
         if split_output.exists():
             _move_tree(split_output, output)
+        task = _start(progress, "sandbox profiles", "indexing executables")
+        _index_sandbox(output)
+        _done(progress, task)

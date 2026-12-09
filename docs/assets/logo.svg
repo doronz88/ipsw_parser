@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- the images of an IPSW, taken apart: the bottom two still packed, the top one lifted out -->
+  <g stroke-linejoin="round" stroke-width="6">
+    <path d="M28 176 L128 226 L128 244 L28 194 Z" fill="#303f9f" stroke="#303f9f"/>
+    <path d="M228 176 L128 226 L128 244 L228 194 Z" fill="#283593" stroke="#283593"/>
+    <path d="M128 126 L228 176 L128 226 L28 176 Z" fill="#3949ab" stroke="#3949ab"/>
+  </g>
+  <g stroke-linejoin="round" stroke-width="6">
+    <path d="M28 136 L128 186 L128 204 L28 154 Z" fill="#2f5fa3" stroke="#2f5fa3"/>
+    <path d="M228 136 L128 186 L128 204 L228 154 Z" fill="#254c85" stroke="#254c85"/>
+    <path d="M128 86 L228 136 L128 186 L28 136 Z" fill="#3b74c4" stroke="#3b74c4"/>
+  </g>
+  <g stroke-linejoin="round" stroke-width="6">
+    <path d="M28 64 L128 114 L128 132 L28 82 Z" fill="#e6b800" stroke="#e6b800"/>
+    <path d="M228 64 L128 114 L128 132 L228 82 Z" fill="#c79a00" stroke="#c79a00"/>
+    <path d="M128 14 L228 64 L128 114 L28 64 Z" fill="#ffd43b" stroke="#ffd43b"/>
+  </g>
+  <path d="M62 64 L182 64" fill="none" stroke="#1a237e" stroke-width="9" stroke-linecap="round" stroke-dasharray="1 17"/>
+  <rect x="184" y="52" width="22" height="24" rx="6" fill="#1a237e"/>
+  <rect x="191" y="59" width="8" height="10" rx="3" fill="#ffd43b"/>
+</svg>
