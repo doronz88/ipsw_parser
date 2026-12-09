@@ -72,16 +72,19 @@ class IPSW:
         """Create an IPSW wrapper around an archive backend."""
         self.archive = archive
         self._logger = logging.getLogger(__file__)
+        self.build_manifest = BuildManifest(self, self._read_build_manifest())
+
+    def _read_build_manifest(self) -> bytes:
         try:
-            manifest_name = next(
-                f for f in self.archive.namelist() if f.startswith("BuildManifest") and f.endswith(".plist")
-            )
-        except StopIteration:
-            raise IpswException("archive does not contain a BuildManifest*.plist file") from None
-        self.build_manifest = BuildManifest(
-            self,
-            self.archive.read(manifest_name),
-        )
+            return self.archive.read("BuildManifest.plist")
+        except (KeyError, OSError):
+            pass
+        # Only then are the members listed, which walks the whole tree of a directory. The iPhone OS 3.0 archives
+        # name it BuildManifesto.plist.
+        for name in self.archive.namelist():
+            if name.startswith("BuildManifest") and name.endswith(".plist"):
+                return self.archive.read(name)
+        raise IpswException("no BuildManifest.plist in the archive: is it an IPSW?")
 
     @cached_property
     def restore_version(self) -> bytes:

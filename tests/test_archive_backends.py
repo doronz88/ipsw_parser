@@ -5,7 +5,7 @@ from zipfile import ZipFile, ZipInfo
 import pytest
 
 from ipsw_parser.archive import DirectoryArchive, ZipArchive
-from ipsw_parser.exceptions import IpswException
+from ipsw_parser.exceptions import IpswException, NoSuchBuildIdentityError
 from ipsw_parser.ipsw import IPSW
 
 
@@ -59,11 +59,31 @@ def test_zip_archive_supports_same_ipsw_behavior(tmp_path: Path) -> None:
         assert ipsw.get_development_files() == ["Firmware/devel-file.bin"]
 
 
-def test_archive_without_manifest_raises_clean_error(tmp_path: Path) -> None:
-    (tmp_path / "not-a-manifest.txt").write_bytes(b"nope")
+def test_the_manifest_of_iphone_os_3_is_found(tmp_path: Path) -> None:
+    (tmp_path / "BuildManifesto.plist").write_bytes(_build_manifest())
 
-    with pytest.raises(IpswException, match="BuildManifest"):
-        IPSW(DirectoryArchive(tmp_path))
+    assert IPSW(DirectoryArchive(tmp_path)).build_manifest.product_version == "1.0"
+
+
+@pytest.mark.parametrize("backend", ["directory", "zip"])
+def test_an_archive_with_no_manifest_is_refused(tmp_path: Path, backend: str) -> None:
+    files = {"Restore.plist": plistlib.dumps({}), "Firmware/x.im4p": b"im4p"}
+    if backend == "directory":
+        for name, data in files.items():
+            (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / name).write_bytes(data)
+        archive = DirectoryArchive(tmp_path)
+    else:
+        with ZipFile(tmp_path / "x.ipsw", "w") as zip_file:
+            for name, data in files.items():
+                zip_file.writestr(name, data)
+        archive = ZipArchive(ZipFile(tmp_path / "x.ipsw"))
+
+    # Not a StopIteration out of the lookup: the error of the package, which says what is missing
+    with pytest.raises(IpswException) as error:
+        IPSW(archive)
+    assert "BuildManifest.plist" in str(error.value)
+    assert not isinstance(error.value, NoSuchBuildIdentityError)
 
 
 def test_directory_extractall_copies_requested_members(tmp_path: Path) -> None:
