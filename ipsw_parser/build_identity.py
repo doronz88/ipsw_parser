@@ -14,8 +14,6 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Callable, Optional, Union
 
 import requests
-from Crypto.Protocol import HPKE
-from Crypto.PublicKey import ECC
 from pyimg4 import IM4P  # pyright: ignore[reportMissingTypeStubs]
 from rich.progress import Progress, TaskID
 
@@ -64,6 +62,10 @@ def aea_key(aea: Path, pem_db: Optional[str] = None) -> str:
     there. ``pem_db`` is the path or the URL of a JSON object of such private keys (base64 encoded PEMs) by
     the last part of their URL, looked at before the URL itself.
     """
+    # Not at the top: it takes over 10 ms to import, for a key which few of the users of this module unwrap
+    from Crypto.Protocol import HPKE
+    from Crypto.PublicKey import ECC
+
     with aea.open("rb") as f:
         magic, _, auth_data_size = struct.unpack("<4sII", f.read(12))
         if magic != AEA_MAGIC:
