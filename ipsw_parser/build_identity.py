@@ -23,6 +23,8 @@ from ipsw_parser.archive import Archive
 from ipsw_parser.component import Component, SupportsPathByEntry
 from ipsw_parser.dsc import DSC_DIRECTORIES, find_dsc, split_dsc
 from ipsw_parser.process import ProcessExecutionError, run
+from ipsw_parser.sandbox import SandboxDecompileError, decompile_collection
+from ipsw_parser.sandbox.kernel import find_sandbox_data
 
 if TYPE_CHECKING:
     from ipsw_parser.build_manifest import BuildManifest
@@ -216,27 +218,58 @@ def _extract_dmg(
 
 
 def _decode_sandbox_profiles(kernel_output: Path, output: Path, profile_type: Optional[str] = None) -> None:
+    """
+    Decompile the sandbox profiles of a kernelcache, each into a file of its own.
+
+    What cannot be decompiled (a kernelcache in a format which is not supported, or one of its profiles) is
+    left to `ipsw`, if it is installed.
+    """
+    output.mkdir(exist_ok=True, parents=True)
+    failed: dict[str, SandboxDecompileError] = {}
+    try:
+        data = find_sandbox_data(kernel_output.read_bytes())
+        blob = data.protobox if profile_type == "protobox" else data.collection
+        profiles = decompile_collection(blob, data.operations, failed) if blob else {}
+    except ValueError as e:
+        if shutil.which("ipsw") is None:
+            raise
+        logger.warning(f"decoding the sandbox profiles of {kernel_output.name} using ipsw: {e}")
+        _decode_sandbox_profiles_using_ipsw(kernel_output, output, profile_type)
+        return
+    for name, sbpl in profiles.items():
+        # Not with_suffix(): it would cut a dotted name short, and com.apple.cloudd would share
+        # com.apple.sb with every other com.apple.* profile
+        (output / f"{name}.sb").write_text(sbpl)
+    if failed and shutil.which("ipsw") is not None:
+        _decode_sandbox_profiles_using_ipsw(kernel_output, output, profile_type, list(failed))
+
+
+def _decode_sandbox_profiles_using_ipsw(
+    kernel_output: Path, output: Path, profile_type: Optional[str] = None, names: Optional[list[str]] = None
+) -> None:
+    """Decode the sandbox profiles of a kernelcache (only those of ``names``, if given) using `ipsw`."""
     args: list[Union[str, Path]] = ["sb", "list", kernel_output]
     if profile_type is not None:
         args += ["--type", profile_type]
 
     output.mkdir(exist_ok=True, parents=True)
 
-    # One process decoding every profile parses the kernelcache once, instead of once per profile
-    batch_args: list[Union[str, Path]] = ["sb", "dec", kernel_output, "--format", "json"]
-    if profile_type is not None:
-        batch_args += ["--type", profile_type]
-    try:
-        profiles = json.loads(run("ipsw", *batch_args))
-    except (ProcessExecutionError, ValueError) as e:
-        logger.warning(f"failed to decode the sandbox profiles at once, decoding them one by one: {e}")
-    else:
-        for profile in profiles:
-            # Not with_suffix(): see decode_worker
-            (output / f"{profile['name']}.sb").write_text(profile["sbpl"])
-        return
+    if names is None:
+        # One process decoding every profile parses the kernelcache once, instead of once per profile
+        batch_args: list[Union[str, Path]] = ["sb", "dec", kernel_output, "--format", "json"]
+        if profile_type is not None:
+            batch_args += ["--type", profile_type]
+        try:
+            profiles = json.loads(run("ipsw", *batch_args))
+        except (ProcessExecutionError, ValueError) as e:
+            logger.warning(f"failed to decode the sandbox profiles at once, decoding them one by one: {e}")
+        else:
+            for profile in profiles:
+                # Not with_suffix(): see decode_worker
+                (output / f"{profile['name']}.sb").write_text(profile["sbpl"])
+            return
 
-    profile_names = run("ipsw", *args).splitlines()
+    profile_names = names or run("ipsw", *args).splitlines()
 
     def decode_worker(profile_name: str) -> None:
         # Not with_suffix(): it would cut a dotted name short, and com.apple.cloudd would share
@@ -431,11 +464,11 @@ class BuildIdentity(UserDict[str, Any]):
             logger.info(f"decoding sandbox profiles into: {sandbox_profiles}")
             try:
                 _decode_sandbox_profiles(kernel_output, sandbox_profiles)
-            except ProcessExecutionError as e:
+            except (ProcessExecutionError, ValueError) as e:
                 logger.error("Failed to extract sandbox profiles: %s", e)
             try:
                 _decode_sandbox_profiles(kernel_output, sandbox_profiles / "protobox", profile_type="protobox")
-            except (ProcessExecutionError, FileNotFoundError, OSError) as e:
+            except (ProcessExecutionError, ValueError, OSError) as e:
                 logger.error("Failed to extract sandbox profiles: %s", e)
             _done(progress, task)
 

@@ -14,8 +14,10 @@ python3 utility for parsing and extracting data from IPSW.
 python3 -m pip install ipsw-parser
 ```
 
-Additionally, if you installed [blacktop/ipsw](https://github.com/blacktop/ipsw), the IPSW extraction will also contain
-the split DSC.
+Extracting an IPSW requires macOS (`hdiutil` and `aea`). Splitting the dyld shared cache additionally requires Xcode.
+
+[blacktop/ipsw](https://github.com/blacktop/ipsw) is optional: if installed, it decodes the sandbox profiles of
+the kernelcaches whose format is not supported yet.
 
 ## Usage
 
