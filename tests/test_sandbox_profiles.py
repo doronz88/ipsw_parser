@@ -1,4 +1,3 @@
-import json
 from pathlib import Path
 from typing import Optional
 
@@ -12,16 +11,12 @@ from ipsw_parser.sandbox.kernel import SandboxData
 PROFILES = ["baseline", "com.apple.cloudd", "com.apple.homed", "spotlightknowledged", "spotlightknowledged.updater"]
 
 
-def _fake_ipsw(calls: list, batch: Optional[str] = None) -> object:
+def _fake_ipsw(calls: list) -> object:
     def run(tool: str, *args: object) -> str:
         calls.append((tool, *map(str, args)))
         assert tool == "ipsw"
         if args[1] == "list":
             return "\n".join(PROFILES) + "\n"
-        if "json" in args:
-            if batch is None:
-                raise ProcessExecutionError(["ipsw", "sb", "dec"], 1, "", "unknown flag: --format")
-            return batch
         name = str(args[3])
         if name == "com.apple.homed":
             raise ProcessExecutionError(["ipsw", "sb", "dec"], 1, "", "cannot decode")
@@ -53,23 +48,21 @@ def test_profile_type_is_passed_to_list_and_decode(tmp_path: Path, monkeypatch: 
 
     build_identity._decode_sandbox_profiles_using_ipsw(kernel, tmp_path / "protobox", profile_type="protobox")
 
-    assert calls[1] == ("ipsw", "sb", "list", str(kernel), "--type", "protobox")
+    assert calls[0] == ("ipsw", "sb", "list", str(kernel), "--type", "protobox")
     assert ("ipsw", "sb", "dec", str(kernel), "spotlightknowledged.updater", "--type", "protobox") in calls
 
 
-def test_profiles_are_decoded_by_a_single_process(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_only_the_profiles_asked_for_are_decoded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list = []
-    batch = json.dumps([{"name": name, "sbpl": f"(profile {name})\n"} for name in PROFILES])
-    monkeypatch.setattr(build_identity, "run", _fake_ipsw(calls, batch))
+    monkeypatch.setattr(build_identity, "run", _fake_ipsw(calls))
     kernel = tmp_path / "kernelcache"
-    output = tmp_path / "protobox"
+    output = tmp_path / "profiles"
 
-    build_identity._decode_sandbox_profiles_using_ipsw(kernel, output, profile_type="protobox")
+    build_identity._decode_sandbox_profiles_using_ipsw(kernel, output, names=["baseline", "com.apple.cloudd"])
 
-    assert calls == [("ipsw", "sb", "dec", str(kernel), "--format", "json", "--type", "protobox")]
-    assert {path.name: path.read_text() for path in output.iterdir()} == {
-        f"{name}.sb": f"(profile {name})\n" for name in PROFILES
-    }
+    # No listing, and no attempt at decoding them all at once
+    assert sorted(calls) == [("ipsw", "sb", "dec", str(kernel), name) for name in ("baseline", "com.apple.cloudd")]
+    assert sorted(path.name for path in output.iterdir()) == ["baseline.sb", "com.apple.cloudd.sb"]
 
 
 def _decompiler(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ipsw: bool, failed: Optional[str] = None) -> Path:
@@ -113,7 +106,7 @@ def test_an_unsupported_kernelcache_is_left_to_ipsw(tmp_path: Path, monkeypatch:
 
     build_identity._decode_sandbox_profiles(kernel, tmp_path / "profiles")
 
-    assert calls[0][:3] == ("ipsw", "sb", "dec")
+    assert calls[0][:3] == ("ipsw", "sb", "list")
     assert (tmp_path / "profiles/baseline.sb").exists()
 
 
