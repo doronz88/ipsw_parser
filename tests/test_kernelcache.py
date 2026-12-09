@@ -23,11 +23,11 @@ def _fat(magic: bytes, fat_arch: str, slices: dict[int, bytes]) -> bytes:
 def test_fat_slice(magic: bytes, fat_arch: str) -> None:
     fat = _fat(magic, fat_arch, {0: b"arm64 kernel", 0x80000002: b"arm64e kernel"})
 
-    assert build_identity._fat_slice(fat, "arm64") == b"arm64 kernel"
-    assert build_identity._fat_slice(fat, "arm64e") == b"arm64e kernel"
-    assert build_identity._fat_slice(b"\xcf\xfa\xed\xfe thin kernel", "arm64e") == b"\xcf\xfa\xed\xfe thin kernel"
+    assert build_identity.fat_slice(fat, "arm64") == b"arm64 kernel"
+    assert build_identity.fat_slice(fat, "arm64e") == b"arm64e kernel"
+    assert build_identity.fat_slice(b"\xcf\xfa\xed\xfe thin kernel", "arm64e") == b"\xcf\xfa\xed\xfe thin kernel"
     with pytest.raises(ValueError, match="no arm64e slice"):
-        build_identity._fat_slice(_fat(magic, fat_arch, {0: b"arm64 kernel"}), "arm64e")
+        build_identity.fat_slice(_fat(magic, fat_arch, {0: b"arm64 kernel"}), "arm64e")
 
 
 def test_kernelcache_payload_is_sliced_by_arch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -43,7 +43,7 @@ def test_kernelcache_payload_is_sliced_by_arch(tmp_path: Path, monkeypatch: pyte
     )
     (tmp_path / "kernelcache").write_bytes(b"im4p")
     fat = _fat(b"\xca\xfe\xba\xbe", ">IIII4x", {0: b"arm64 kernel", 0x80000002: b"arm64e kernel"})
-    monkeypatch.setattr(build_identity, "_im4p_payload", lambda data: fat)
+    monkeypatch.setattr(build_identity, "im4p_payload", lambda data: fat)
 
     ipsw = IPSW(DirectoryArchive(tmp_path))
     assert ipsw.build_manifest.build_identities[0].get_kernelcache_payload() == fat

@@ -57,7 +57,7 @@ def test_key_is_unwrapped_with_the_private_key_of_the_pem_db(tmp_path: Path, mon
     pem_db.write_text(_pem_db(private_key, "somekey="))
     monkeypatch.delattr(build_identity.requests, "get")
 
-    key = build_identity._aea_key(_aea(tmp_path / "image.dmg.aea", private_key), str(pem_db))
+    key = build_identity.aea_key(_aea(tmp_path / "image.dmg.aea", private_key), str(pem_db))
 
     assert base64.b64decode(key) == SYMMETRIC_KEY
 
@@ -78,7 +78,7 @@ def test_private_key_is_fetched(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 
     monkeypatch.setattr(build_identity.requests, "get", get)
 
-    key = build_identity._aea_key(_aea(tmp_path / "image.dmg.aea", private_key), pem_db)
+    key = build_identity.aea_key(_aea(tmp_path / "image.dmg.aea", private_key), pem_db)
 
     assert base64.b64decode(key) == SYMMETRIC_KEY
     assert fetched == ([] if pem_db is None else [pem_db]) + [KEY_URL]
@@ -89,7 +89,7 @@ def test_a_file_which_is_not_an_aea_is_refused(tmp_path: Path) -> None:
     image.write_bytes(b"koly" + bytes(64))
 
     with pytest.raises(ValueError, match="not an Apple Encrypted Archive"):
-        build_identity._aea_key(image)
+        build_identity.aea_key(image)
 
 
 @pytest.mark.parametrize("free", [0, 1 << 40])
@@ -104,7 +104,7 @@ def test_a_full_disk_is_not_reported_as_a_decryption_failure(
         raise ProcessExecutionError(["aea"], 1, "", "Authentication failed\nbyte stream write error")
 
     monkeypatch.setattr(build_identity, "run", run)
-    monkeypatch.setattr(build_identity, "_aea_key", lambda *args: "key")
+    monkeypatch.setattr(build_identity, "aea_key", lambda *args: "key")
     monkeypatch.setattr(build_identity.shutil, "disk_usage", lambda path: SimpleNamespace(free=free))
 
     with pytest.raises(OSError, match="not enough free space") as e:

@@ -10,7 +10,7 @@ import pytest
 from typer.testing import CliRunner
 
 from ipsw_parser import __main__ as main
-from ipsw_parser.sandbox import Graph, GraphNode, GraphProfile
+from ipsw_parser.sandbox import Graph, GraphNode, GraphProfile, sandbox
 from ipsw_parser.sandbox.kernel import SandboxData
 from ipsw_parser.sandbox.processes import find_executables, find_process, index_processes, read_signature
 from ipsw_parser.sandbox.report import AGENTS_MARKER, write_agents, write_html, write_sqlite
@@ -190,9 +190,9 @@ def test_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _write(root, "usr/libexec/daemon", _executable("com.apple.daemon", {"seatbelt-profiles": ["daemon"]}))
     graphs = _graphs()
     data = SandboxData(collection=b"c", protobox=b"p", platform_profile=b"f", operations=["default", "mach-lookup"])
-    monkeypatch.setattr(main, "find_sandbox_data", lambda kernel: data)
+    monkeypatch.setattr(sandbox, "find_sandbox_data", lambda kernel: data)
     monkeypatch.setattr(
-        main, "load_graphs", lambda data, names=("builtin", "protobox", "platform"): {n: graphs[n] for n in names}
+        sandbox, "load_graphs", lambda data, names=("builtin", "protobox", "platform"): {n: graphs[n] for n in names}
     )
 
     def run(*arguments: str) -> str:

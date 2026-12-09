@@ -38,7 +38,7 @@ CPU_TYPE_ARM64 = 0x0100000C
 CPU_SUBTYPE_ARM64E = 2
 
 
-def _fat_slice(data: bytes, arch: str) -> bytes:
+def fat_slice(data: bytes, arch: str) -> bytes:
     """
     Return the ``arch`` (arm64 or arm64e) slice of a FAT Mach-O. A thin one is returned as it is.
 
@@ -56,7 +56,7 @@ def _fat_slice(data: bytes, arch: str) -> bytes:
     raise ValueError(f"The FAT Mach-O has no {arch} slice.")
 
 
-def _aea_key(aea: Path, pem_db: Optional[str] = None) -> str:
+def aea_key(aea: Path, pem_db: Optional[str] = None) -> str:
     """
     Return the symmetric key of an Apple Encrypted Archive, base64 encoded.
 
@@ -198,7 +198,7 @@ def _extract_dmg(
                     "-o",
                     dmg,
                     "-key-value",
-                    f"base64:{_aea_key(Path(aea_dmg), pem_db)}",
+                    f"base64:{aea_key(Path(aea_dmg), pem_db)}",
                 )
             except ProcessExecutionError as e:
                 if "write error" in e.stderr:
@@ -329,16 +329,16 @@ def _extract_kernelcache(build_identity: "BuildIdentity", output: Path) -> Path:
     output.mkdir(parents=True, exist_ok=True)
 
     logger.info(f"extracting kernel into: {kernel_output}")
-    payload = _im4p_payload(kernel_component.data)
+    payload = im4p_payload(kernel_component.data)
     # In case the kernel is a FAT image, extract the arm64 macho
     with suppress(ValueError):
-        payload = _fat_slice(payload, "arm64")
+        payload = fat_slice(payload, "arm64")
     kernel_output.write_bytes(payload)
 
     return kernel_output
 
 
-def _kernel_identities(build_identity: "BuildIdentity") -> list["BuildIdentity"]:
+def kernel_identities(build_identity: "BuildIdentity") -> list["BuildIdentity"]:
     """
     Return a build identity for each kernelcache of the IPSW.
 
@@ -351,7 +351,7 @@ def _kernel_identities(build_identity: "BuildIdentity") -> list["BuildIdentity"]
     return list(kernels.values())
 
 
-def _im4p_payload(data: bytes) -> bytes:
+def im4p_payload(data: bytes) -> bytes:
     """Return the decompressed payload of an IM4P."""
     payload = IM4P(data).payload
     if payload is None:
@@ -435,8 +435,8 @@ class BuildIdentity(UserDict[str, Any]):
 
     def get_kernelcache_payload(self, arch: Optional[str] = None) -> bytes:
         """Return the decompressed kernelcache payload, optionally sliced by arch."""
-        payload = _im4p_payload(self.build_manifest.build_identities[0].get_component("KernelCache").data)
-        return payload if arch is None else _fat_slice(payload, arch)
+        payload = im4p_payload(self.build_manifest.build_identities[0].get_component("KernelCache").data)
+        return payload if arch is None else fat_slice(payload, arch)
 
     def extract_sandbox_profiles(self, output: Path) -> None:
         """Decode the normal and protobox sandbox profiles of every kernelcache into a directory of its own."""
@@ -449,7 +449,7 @@ class BuildIdentity(UserDict[str, Any]):
                 _decode_sandbox_profiles(kernel_output, profiles / "protobox", profile_type="protobox")
 
         with ThreadPoolExecutor() as executor:
-            list(executor.map(decode, _kernel_identities(self)))
+            list(executor.map(decode, kernel_identities(self)))
 
     def extract(self, output: Path, pem_db: Optional[str] = None, progress: Optional[Progress] = None) -> None:
         """
@@ -511,7 +511,7 @@ class BuildIdentity(UserDict[str, Any]):
         # The images and the kernelcaches don't depend on each other, and each of them is mostly
         # waiting for an external tool
         with ThreadPoolExecutor() as executor:
-            jobs = [executor.submit(extract_kernel, identity) for identity in _kernel_identities(self)]
+            jobs = [executor.submit(extract_kernel, identity) for identity in kernel_identities(self)]
             jobs += [executor.submit(extract_image, name, *image) for name, image in images.items()]
             for job in jobs:
                 job.result()

@@ -72,3 +72,30 @@ tools. A decision a profile delegates is the one of its parent profile.
 `extract` also writes, for each kernelcache, `Kernels/<name>/sandbox/processes.json` (the profile of each
 executable, and how it is known), and an `AGENTS.md` at the root of the extraction describing all of this to
 the tools reading it.
+
+## Python API
+
+```python
+from pathlib import Path
+
+from ipsw_parser.ipsw import IPSW
+from ipsw_parser.sandbox import Sandbox
+
+ipsw = IPSW.create_from_path("iPhone.ipsw")  # a file, an extracted IPSW directory or a URL
+identity = ipsw.build_manifest.build_identities[0]
+identity.extract(Path("extracted"))  # the filesystem layout
+kernel = identity.get_kernelcache_payload()  # the decompressed kernelcache
+
+sandbox = Sandbox.open("extracted")  # or an .ipsw, or a kernelcache file
+sandbox.profiles()  # names, also of "protobox" and "platform"
+sandbox.decompile("backboardd")  # SBPL
+answers = sandbox.check("mach-lookup", {"global-name": "com.apple.tccd"}, profile="backboardd")
+answers["builtin"].verdict  # "allow", "deny" or "conditional" (see .outcomes)
+sandbox.check("file-read-data", {"path": "/private/var/tmp/x"}, process="backboardd", no_extension=True)
+sandbox.who_can("iokit-open-user-client", {"iokit-registry-entry-class": "IOSurfaceRootUserClient"})
+sandbox.write_sqlite(Path("sandbox.sqlite"))
+```
+
+`ipsw_parser.sandbox` also has the parts it is made of: `find_sandbox_data()` (the compiled profiles of a
+kernelcache), `decompile_collection()`, `parse_graph()` (the decision graphs) and `Query`.
+`ipsw_parser.build_identity` has `fat_slice()`, `im4p_payload()` and `aea_key()`.

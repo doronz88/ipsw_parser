@@ -1,8 +1,9 @@
+from pathlib import Path
 from typing import Any, Optional
 
 import pytest
 
-from ipsw_parser.sandbox import Graph, GraphNode, GraphProfile
+from ipsw_parser.sandbox import Graph, GraphNode, GraphProfile, Sandbox, sandbox
 from ipsw_parser.sandbox.query import Condition, Query, match_text, read_argument
 
 
@@ -268,3 +269,27 @@ def test_who_can() -> None:
 
     assert who("com.apple.a") == {"always": "allow", "named": "allow", "extended": "conditional"}
     assert who("com.apple.b", filters={"extension": False}) == {"always": "allow"}
+
+
+def test_sandbox_is_asked_by_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    allow, deny = GraphNode(0, decision="allow"), GraphNode(1, decision="deny")
+    lookup = GraphNode(2, "global-name", ['(global-name "com.apple.a")'], 0, 1)
+    profile = GraphProfile("daemon", None, [], {"default": 1, "mach-lookup": 2})
+    graph = Graph([profile], {0: allow, 1: deny, 2: lookup})
+    monkeypatch.setattr(sandbox, "load_graphs", lambda data, names: dict.fromkeys(names, graph))
+    monkeypatch.setattr(sandbox, "find_sandbox_data", lambda kernel: None)
+    kernel = tmp_path / "kernelcache"
+    kernel.write_bytes(b"\xcf\xfa\xed\xfe kernel")
+
+    opened = Sandbox.open(kernel)
+    assert (opened.name, opened.root, opened.profiles()) == ("kernelcache", None, ["daemon"])
+    answers = opened.check("mach-lookup", {"global-name": "com.apple.a"}, profile="daemon", platform=False)
+    assert {collection: result.verdict for collection, result in answers.items()} == {"builtin": "allow"}
+    assert [result.verdict for result in opened.who_can("mach-lookup", {"global-name": "com.apple.b"})] == []
+    # What is wrongly asked tells what may be asked
+    with pytest.raises(LookupError, match="did you mean mach-lookup"):
+        opened.check("mach-lookupp", profile="daemon")
+    with pytest.raises(LookupError, match="extracted IPSW"):
+        opened.check("mach-lookup", process="daemon")
+    with pytest.raises(FileNotFoundError):
+        Sandbox.open(tmp_path / "missing")

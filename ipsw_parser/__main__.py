@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 import contextlib
 import dataclasses
-import difflib
 import json
 import logging
 import sys
-import zipfile
+from collections.abc import Generator
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Annotated, Any, Optional
@@ -15,25 +14,11 @@ import typer
 from rich.console import Console
 from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn, TimeElapsedColumn
 
-from ipsw_parser.build_identity import (
-    _decode_sandbox_profiles,  # pyright: ignore[reportPrivateUsage]
-    _fat_slice,  # pyright: ignore[reportPrivateUsage]
-    _im4p_payload,  # pyright: ignore[reportPrivateUsage]
-    _kernel_identities,  # pyright: ignore[reportPrivateUsage]
-)
+from ipsw_parser.build_identity import _decode_sandbox_profiles  # pyright: ignore[reportPrivateUsage]
 from ipsw_parser.ipsw import IPSW
-from ipsw_parser.sandbox import Graph, decompile_profile
-from ipsw_parser.sandbox.kernel import SandboxData, find_sandbox_data
-from ipsw_parser.sandbox.processes import (
-    INDEX_NAME,
-    find_executables,
-    find_process,
-    index_processes,
-    read_signature,
-    write_index,
-)
-from ipsw_parser.sandbox.query import LIMIT, VALUE_FILTERS, Outcome, Query, Result
-from ipsw_parser.sandbox.report import COLLECTIONS, SCHEMA_HELP, load_graphs, write_html, write_sqlite
+from ipsw_parser.sandbox import Sandbox
+from ipsw_parser.sandbox.query import LIMIT, VALUE_FILTERS, Outcome, Result
+from ipsw_parser.sandbox.report import COLLECTIONS, SCHEMA_HELP
 
 ansilogs.install(logging.DEBUG)
 
@@ -131,7 +116,6 @@ def device_support(ipsw: IpswArgument, pem_db: PemDbOption = None) -> None:
 sb = typer.Typer(help="Sandbox profiles which are compiled into a kernelcache.", no_args_is_help=True)
 cli.add_typer(sb, name="sb")
 
-MACHO_MAGICS = (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf")
 
 SandboxArgument = Annotated[
     str, typer.Argument(help="An extracted IPSW (the output of `extract`), an IPSW, or a kernelcache file.")
@@ -180,80 +164,13 @@ LimitOption = Annotated[int, typer.Option("--limit", help="How many ways of reac
 JsonOption = Annotated[bool, typer.Option("--json", help="Print JSON.")]
 
 
-@dataclasses.dataclass
-class _Source:
-    """The kernelcache a command reads, and the extraction it is from (if any)."""
-
-    name: str
-    kernel: bytes
-    root: Optional[Path] = None
-
-    @property
-    def data(self) -> SandboxData:
-        try:
-            return find_sandbox_data(self.kernel)
-        except ValueError as e:
-            raise typer.BadParameter(f"{self.name}: {e}") from e
-
-    def graphs(self, collections: tuple[str, ...] = COLLECTIONS) -> dict[str, Graph]:
-        try:
-            return load_graphs(self.data, collections)
-        except ValueError as e:
-            raise typer.BadParameter(f"{self.name}: {e}") from e
-
-    def processes(self) -> list[dict[str, Any]]:
-        """Return the profile of each executable of the extraction."""
-        if self.root is None:
-            raise typer.BadParameter("the executables are only known in an extracted IPSW (see `extract`)")
-        index = self.root / "Kernels" / self.name / "sandbox" / INDEX_NAME
-        if index.exists():
-            return json.loads(index.read_text())["processes"]
-        graphs = self.graphs()
-        processes = index_processes(
-            find_executables(self.root), graphs["builtin"], graphs.get("protobox"), graphs["platform"]
-        )
-        # An extraction which predates the index gets it, for the next time
-        with contextlib.suppress(OSError):
-            index.parent.mkdir(exist_ok=True)
-            write_index(index, processes)
-        return processes
-
-
-def _pick(kernels: dict[str, Any], kernel: Optional[str]) -> str:
-    if kernel is None and len(kernels) == 1:
-        return next(iter(kernels))
-    if kernel not in kernels:
-        raise typer.BadParameter(f"choose a kernelcache with --kernel: {', '.join(sorted(kernels)) or 'there is none'}")
-    return kernel
-
-
-def _open(target: str, kernel: Optional[str]) -> _Source:
-    path = Path(target)
-    if (path / "Kernels").is_dir():
-        kernels = {
-            entry.name: entry / entry.name for entry in (path / "Kernels").iterdir() if (entry / entry.name).is_file()
-        }
-        name = _pick(kernels, kernel)
-        return _Source(name, kernels[name].read_bytes(), path)
-    if "://" in target or path.is_dir() or (path.is_file() and zipfile.is_zipfile(path)):
-        identity = IPSW.create_from_path(target).build_manifest.build_identities[0]
-        identities = {Path(i.get_component_path("KernelCache")).name: i for i in _kernel_identities(identity)}
-        name = _pick(identities, kernel)
-        data = _im4p_payload(identities[name].get_component("KernelCache").data)
-    elif path.is_file():
-        name, data = path.name, path.read_bytes()
-        if data[:4] not in MACHO_MAGICS:
-            try:
-                data = _im4p_payload(data)
-            except Exception as e:
-                raise typer.BadParameter(f"{target} is neither a kernelcache nor an IPSW") from e
-    else:
-        raise typer.BadParameter(f"{target} does not exist")
+@contextlib.contextmanager
+def _usage() -> Generator[None, None, None]:
+    """Report what a command was wrongly asked as a usage error."""
     try:
-        data = _fat_slice(data, "arm64")
-    except ValueError:
-        data = _fat_slice(data, "arm64e")
-    return _Source(name, data)
+        yield
+    except (LookupError, ValueError, OSError) as e:
+        raise typer.BadParameter(str(e)) from e
 
 
 def _pairs(items: Optional[list[str]], what: str) -> list[tuple[str, str]]:
@@ -264,50 +181,11 @@ def _pairs(items: Optional[list[str]], what: str) -> list[tuple[str, str]]:
     return pairs  # pyright: ignore[reportReturnType]
 
 
-def _query(
-    graph: Graph,
-    values: Optional[list[str]],
-    variables: Optional[list[str]],
-    assume: Optional[list[str]],
-    assume_not: Optional[list[str]],
-    no_extension: bool,
-    no_entitlement: bool,
-    without: Optional[list[str]],
-    limit: int,
-    entitlements: Optional[dict[str, Any]] = None,
-    identifier: Optional[str] = None,
-) -> Query:
-    tested: dict[str, list[str]] = {}
-    for name, value in _pairs(values, "FILTER=VALUE"):
-        tested.setdefault(name, []).append(value)
-    if identifier:
-        tested.setdefault("signing-identifier", [identifier])
-    filters: dict[str, bool] = dict.fromkeys(without or [], False)
-    if no_extension:
-        filters["extension"] = False
-    if no_entitlement:
-        filters.update({"%entitlement": False, "require-ancestor-with-entitlement": False})
-    assumptions = {**dict.fromkeys(assume or [], True), **dict.fromkeys(assume_not or [], False)}
-    try:
-        return Query(graph, tested, assumptions, filters, dict(_pairs(variables, "NAME=VALUE")), entitlements, limit)
-    except ValueError as e:
-        raise typer.BadParameter(str(e)) from e
-
-
-def _operation(graph: Graph, operation: str) -> str:
-    operations = graph.profiles[0].operations
-    if operation not in operations:
-        close = difflib.get_close_matches(operation, operations)
-        raise typer.BadParameter(f"no operation {operation}" + (f": did you mean {', '.join(close)}?" if close else ""))
-    return operation
-
-
-def _profile(graph: Graph, profile: str) -> str:
-    names = [p.name for p in graph.profiles]
-    if profile not in names:
-        close = difflib.get_close_matches(profile, names)
-        raise typer.BadParameter(f"no profile {profile}" + (f": did you mean {', '.join(close)}?" if close else ""))
-    return profile
+def _values(items: Optional[list[str]]) -> dict[str, list[str]]:
+    values: dict[str, list[str]] = {}
+    for name, value in _pairs(items, "FILTER=VALUE"):
+        values.setdefault(name, []).append(value)
+    return values
 
 
 def _show_outcomes(outcomes: list[Outcome], indent: str) -> None:
@@ -343,15 +221,17 @@ def sb_list(target: SandboxArgument, kernel: KernelOption = None, profile_type: 
     collections = COLLECTIONS if profile_type == "all" else (profile_type,)
     if not set(collections) <= set(COLLECTIONS):
         raise typer.BadParameter(f"--type is one of {', '.join(COLLECTIONS)}, all")
-    for collection, graph in _open(target, kernel).graphs(collections).items():
-        for profile in graph.profiles:
-            print(profile.name if profile_type != "all" else f"{collection}\t{profile.name}")
+    with _usage():
+        for collection, graph in Sandbox.open(target, kernel).graphs(collections).items():
+            for profile in graph.profiles:
+                print(profile.name if profile_type != "all" else f"{collection}\t{profile.name}")
 
 
 @sb.command("ops")
 def sb_ops(target: SandboxArgument, kernel: KernelOption = None) -> None:
     """List the sandbox operations of the kernel."""
-    print("\n".join(_open(target, kernel).data.operations))
+    with _usage():
+        print("\n".join(Sandbox.open(target, kernel).operations))
 
 
 @sb.command("dec")
@@ -369,28 +249,22 @@ def sb_dec(
 
     What cannot be decompiled is left to `ipsw`, if it is installed.
     """
-    source = _open(target, kernel)
-    with TemporaryDirectory() as temp_dir:
+    with _usage(), TemporaryDirectory() as temp_dir:
+        source = Sandbox.open(target, kernel)
         if profile_type == "platform":
-            try:
-                text = decompile_profile(source.data.platform_profile, source.data.operations)
-            except ValueError as e:
-                raise typer.BadParameter(str(e)) from e
+            text = source.decompile("platform", "platform")
         else:
             # The decoder (and ipsw, when it is left to it) reads the kernelcache from a file
             kernel_path = Path(temp_dir) / source.name
             kernel_path.write_bytes(source.kernel)
             profiles = Path(temp_dir) / "profiles" if profile is not None or output is None else output
-            try:
-                if profile is None and output is None:
-                    raise typer.BadParameter("give a profile, or a directory for all of them with -o")
-                if profile is None or profile_type == "builtin":
-                    _decode_sandbox_profiles(kernel_path, profiles)
-                if profile is None or profile_type == "protobox":
-                    protobox = profiles / "protobox" if profile is None else profiles
-                    _decode_sandbox_profiles(kernel_path, protobox, profile_type="protobox")
-            except ValueError as e:
-                raise typer.BadParameter(str(e)) from e
+            if profile is None and output is None:
+                raise typer.BadParameter("give a profile, or a directory for all of them with -o")
+            if profile is None or profile_type == "builtin":
+                _decode_sandbox_profiles(kernel_path, profiles)
+            if profile is None or profile_type == "protobox":
+                protobox = profiles / "protobox" if profile is None else profiles
+                _decode_sandbox_profiles(kernel_path, protobox, profile_type="protobox")
             if profile is None:
                 return
             if not (profiles / f"{profile}.sb").is_file():
@@ -436,58 +310,31 @@ def sb_check(
     The verdict is allow, deny, or conditional: each decision which can be reached is then listed with the tests
     it depends on, which nothing given here settles. A decision which is delegated is the one of the parent profile.
     """
-    if (profile is None) == (process is None):
-        raise typer.BadParameter("give either --profile or --process")
-    source = _open(target, kernel)
-    asked: dict[str, str] = {}
-    entry: Optional[dict[str, Any]] = None
-    entitlements: Optional[dict[str, Any]] = None
-    identifier: Optional[str] = None
-    if process is not None:
-        processes = source.processes()
-        assert source.root is not None
-        try:
-            entry = find_process(processes, process)
-        except LookupError as e:
-            raise typer.BadParameter(str(e)) from e
-        signature = read_signature(source.root / entry["path"])
-        if signature is not None:
-            identifier, entitlements = signature
-        if entry["profile"] is not None:
-            asked["builtin"] = entry["profile"]
-        if entry["protobox"] is not None:
-            asked["protobox"] = entry["protobox"]
-    else:
-        assert profile is not None
-        asked[profile_type] = profile
-    if platform and "platform" not in asked:
-        asked["platform"] = "platform"
-    graphs = source.graphs(tuple(asked))
-    results: list[dict[str, Any]] = []
-    for collection, name in asked.items():
-        if collection not in graphs:
-            raise typer.BadParameter(f"{source.name} has no {collection} profiles")
-        graph = graphs[collection]
-        query = _query(
-            graph,
-            values,
-            var,
-            assume,
-            assume_not,
-            no_extension,
-            no_entitlement,
-            without,
-            limit,
-            entitlements,
-            identifier,
+    with _usage():
+        source = Sandbox.open(target, kernel)
+        entry = source.process(process) if process is not None else None
+        answers = source.check(
+            operation,
+            _values(values),
+            profile=profile,
+            process=process,
+            collection=profile_type,
+            platform=platform,
+            variables=dict(_pairs(var, "NAME=VALUE")),
+            assume=assume or (),
+            assume_not=assume_not or (),
+            without=without or (),
+            no_extension=no_extension,
+            no_entitlement=no_entitlement,
+            limit=limit,
         )
-        result = query.check(_profile(graph, name), _operation(graph, operation))
-        results.append(_result(collection, result))
-        if not as_json:
-            _show(collection, result, limit)
     if as_json:
+        results = [_result(collection, result) for collection, result in answers.items()]
         print(json.dumps({"kernel": source.name, "process": entry, "results": results}, indent=1))
-    elif entry is not None:
+        return
+    for collection, result in answers.items():
+        _show(collection, result, limit)
+    if entry is not None:
         print(f"{entry['path']}: profile {entry['profile']} ({entry['certainty']}), protobox {entry['protobox']}")
 
 
@@ -512,13 +359,20 @@ def sb_who_can(
 
     --no-extension and --no-entitlement leave out what needs a sandbox extension or an entitlement.
     """
-    source = _open(target, kernel)
-    graphs = source.graphs((profile_type,)) if profile_type in COLLECTIONS else {}
-    if profile_type not in graphs:
-        raise typer.BadParameter(f"{source.name} has no {profile_type} profiles")
-    graph = graphs[profile_type]
-    query = _query(graph, values, var, assume, assume_not, no_extension, no_entitlement, without, limit)
-    results = query.who_can(_operation(graph, operation))
+    with _usage():
+        source = Sandbox.open(target, kernel)
+        results = source.who_can(
+            operation,
+            _values(values),
+            collection=profile_type,
+            variables=dict(_pairs(var, "NAME=VALUE")),
+            assume=assume or (),
+            assume_not=assume_not or (),
+            without=without or (),
+            no_extension=no_extension,
+            no_entitlement=no_entitlement,
+            limit=limit,
+        )
     if as_json:
         print(json.dumps({"kernel": source.name, "results": [_result(profile_type, r) for r in results]}, indent=1))
         return
@@ -535,8 +389,8 @@ def sb_graph(
     kernel: KernelOption = None,
 ) -> None:
     """Write a page to browse the decision graph of each operation of each profile. It needs nothing else to open."""
-    source = _open(target, kernel)
-    write_html(output, source.name, source.graphs())
+    with _usage():
+        Sandbox.open(target, kernel).write_html(output)
 
 
 @sb.command("export", help="Write the decision graphs as a SQLite database.\n\n\b\n" + SCHEMA_HELP)
@@ -545,8 +399,8 @@ def sb_export(
     output: Annotated[Path, typer.Argument(help="The SQLite file to write.")],
     kernel: KernelOption = None,
 ) -> None:
-    source = _open(target, kernel)
-    write_sqlite(output, source.graphs(), source.processes() if source.root is not None else None)
+    with _usage():
+        Sandbox.open(target, kernel).write_sqlite(output)
 
 
 if __name__ == "__main__":
