@@ -2,8 +2,10 @@ import json
 import logging
 import os
 import shutil
+import struct
 from collections import UserDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import suppress
 from functools import cached_property
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -24,6 +26,26 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 AEA_MAGIC = b"AEA1"
+CPU_TYPE_ARM64 = 0x0100000C
+CPU_SUBTYPE_ARM64E = 2
+
+
+def _fat_slice(data: bytes, arch: str) -> bytes:
+    """
+    Return the ``arch`` (arm64 or arm64e) slice of a FAT Mach-O. A thin one is returned as it is.
+
+    :raises ValueError: if the FAT Mach-O has no such slice.
+    """
+    fat_arch = {b"\xca\xfe\xba\xbe": ">IIII4x", b"\xca\xfe\xba\xbf": ">IIQQ8x"}.get(data[:4])
+    if fat_arch is None:
+        return data
+    (count,) = struct.unpack_from(">I", data, 4)
+    for i in range(count):
+        cpu_type, cpu_subtype, offset, size = struct.unpack_from(fat_arch, data, 8 + i * struct.calcsize(fat_arch))
+        is_arm64e = cpu_subtype & 0xFFFFFF == CPU_SUBTYPE_ARM64E
+        if cpu_type == CPU_TYPE_ARM64 and arch == ("arm64e" if is_arm64e else "arm64"):
+            return data[offset : offset + size]
+    raise ValueError(f"The FAT Mach-O has no {arch} slice.")
 
 
 def _start(progress: Progress, name: str, phase: str) -> TaskID:
@@ -188,13 +210,11 @@ def _extract_kernelcache(build_identity: "BuildIdentity", output: Path) -> Path:
     output.mkdir(parents=True, exist_ok=True)
 
     logger.info(f"extracting kernel into: {kernel_output}")
-    kernel_output.write_bytes(_im4p_payload(kernel_component.data))
-    try:
-        # In case the kernel is a FAT image, extract the arm64 macho
-        run("ipsw", "macho", "lipo", "-a", "arm64", kernel_output)
-        next(iter(kernel_output.parent.glob("*.arm64"))).rename(kernel_output)
-    except ProcessExecutionError:
-        pass
+    payload = _im4p_payload(kernel_component.data)
+    # In case the kernel is a FAT image, extract the arm64 macho
+    with suppress(ValueError):
+        payload = _fat_slice(payload, "arm64")
+    kernel_output.write_bytes(payload)
 
     return kernel_output
 
@@ -297,14 +317,7 @@ class BuildIdentity(UserDict[str, Any]):
     def get_kernelcache_payload(self, arch: Optional[str] = None) -> bytes:
         """Return the decompressed kernelcache payload, optionally sliced by arch."""
         payload = _im4p_payload(self.build_manifest.build_identities[0].get_component("KernelCache").data)
-        if arch is None:
-            return payload
-
-        with TemporaryDirectory() as temp_dir:
-            kernel_output = Path(temp_dir) / "kernel"
-            kernel_output.write_bytes(payload)
-            run("ipsw", "macho", "lipo", "-a", arch, kernel_output)
-            return Path(next(kernel_output.parent.glob(f"*.{arch}"))).read_bytes()
+        return payload if arch is None else _fat_slice(payload, arch)
 
     def extract_sandbox_profiles(self, output: Path) -> None:
         """Decode the normal and protobox sandbox profiles of every kernelcache into a directory of its own."""
