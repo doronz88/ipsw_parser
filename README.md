@@ -8,6 +8,8 @@
 
 python3 utility for parsing and extracting data from IPSW.
 
+Documentation: <https://doronz88.github.io/ipsw_parser/>
+
 ## Installation
 
 ```shell

@@ -1,0 +1,202 @@
+# Sandbox profiles
+
+The sandbox profiles of iOS are compiled into the kernelcache. The `sb` commands list them, decompile them
+and answer what they decide. They take an extracted IPSW (the output of `extract`), an `.ipsw` (the
+kernelcache is read straight from it) or a kernelcache file, and `--kernel NAME` when there are several
+kernelcaches.
+
+The outputs below are those of the kernelcache of iPhone19,4, iOS 27.3 (24C65).
+
+The supported releases are iOS 16.0 to 27.3. Another one is refused with
+`unsupported sandbox profile format`: see [Maintaining the sandbox tables](maintaining-tables.md).
+
+## Listing: `sb list`, `sb ops`
+
+A kernelcache has three collections of profiles: `builtin`, `protobox`, and the single `platform` profile.
+
+```console
+$ ipsw-parser sb list extracted/ | head -4
+baseline
+AGXCompilerService
+ANECompilerService
+APSCarryLog
+$ ipsw-parser sb list extracted/ --type all | cut -f1 | sort | uniq -c
+ 296 builtin
+   1 platform
+1043 protobox
+$ ipsw-parser sb ops extracted/ | head -3
+default
+appleevent-send
+asr-parser-enter
+```
+
+`sb ops` lists the 210 operations of that kernel. A profile name is not a process name: see
+[which profile a process has](#which-profile-a-process-has).
+
+## Decompiling: `sb dec`
+
+```console
+$ ipsw-parser sb dec extracted/ nointernet
+(version 1)
+(enable-profile-flag "common-debugging-rules")
+
+;; implicit: the profile has no rule for the operations below. The compiler decides them by
+;; itself, whatever the default of the profile is: (version 1) allows some of them, and the
+;; others are denied unless a rule allows them. They are listed for the reader only.
+;; (deny file-write-setugid)
+;; (deny system-kas-info)
+;; (deny storage-class-map)
+
+(allow default)
+
+(allow job-creation)
+
+(deny network*
+	(local ip "*:*")
+)
+
+(allow network-outbound
+	(control-name "com.apple.flow-divert")
+)
+
+(deny qtn-exec-no-quarantine)
+(allow qtn-exec-no-quarantine
+	(require-ancestor-with-entitlement "com.apple.security.files.user-selected.executable")
+)
+```
+
+`-o FILE` writes it to a file, `--type protobox` or `--type platform` reads another collection, and without a
+profile `-o DIRECTORY` gets all of them (the protobox ones under `protobox/`).
+
+Two things to know when reading a decompiled profile:
+
+- The `;; implicit:` lines are decisions which are in the compiled profile although no rule of the source
+  asked for them: here `file-write-setugid` is denied in spite of `(allow default)`.
+- Most profiles start with `(delegate default)`: what they have no rule for is decided by their parent
+  profile (`baseline`, for most).
+
+So the text alone does not tell what a process may do. `check` does.
+[The decompiler](../internals/sandbox-decompiler.md) explains how the text is made.
+
+## Asking: `sb check`
+
+`check` walks the compiled rules of a profile for an operation. `FILTER=VALUE` gives the value a filter
+tests.
+
+```console
+$ ipsw-parser sb check extracted/ mach-lookup global-name=com.apple.tccd --profile backboardd --no-platform
+builtin profile backboardd, mach-lookup: allow
+  allow  [decided by backboardd]
+    - always
+```
+
+The verdict is `allow`, `deny` or `conditional`. A conditional answer lists each decision which can be
+reached, with the tests it depends on:
+
+```console
+$ ipsw-parser sb check extracted/ mach-lookup global-name=com.apple.no.such --profile backboardd \
+    --no-extension --without local-name --without xpc-service-name --no-platform
+builtin profile backboardd, mach-lookup: conditional
+  allow  [decided by baseline]
+    - (profile-flag "autobox-client-telemetry")
+  deny  [decided by baseline]
+    - not (profile-flag "autobox-client-telemetry")
+```
+
+Here `backboardd` has no rule for that name and delegates to `baseline`, which allows it only under a profile
+flag. What the files cannot tell (the extensions a process holds, the state of the device) is reported as a
+condition, never guessed. These options settle more of it:
+
+| Option | Meaning |
+| --- | --- |
+| `FILTER=VALUE` | The value a filter tests: `path`, `global-name`, `local-name`, `xpc-service-name`, `iokit-registry-entry-class`, `sysctl-name`, `preference-domain`, `syscall-number`... (`sb check --help` lists them). Repeat a filter for the other names of the same thing |
+| `--var NAME=VALUE` | The value of a `${NAME}` of the patterns, such as `HOME` |
+| `--assume ARGUMENT`, `--assume-not ARGUMENT` | An argument which matches, or does not: `'(system-attribute internal-build)'` |
+| `--without FILTER` | The operation has no such thing: a lookup of a global name has no `local-name` |
+| `--no-extension` | The process holds no sandbox extension |
+| `--no-entitlement` | The process has none of the entitlements which are tested |
+| `--no-platform` | Do not ask the platform profile as well. It applies to every process, next to its own profile, so `check` reports both by default |
+| `--limit N` | How many ways of reaching its decisions an answer holds (64) |
+| `--json` | Print the answer as JSON, for tools |
+
+An operation or a profile which does not exist is an error naming the close ones:
+
+```console
+$ ipsw-parser sb check extracted/ mach-lookupp --profile backboardd
+Invalid value: no operation mach-lookupp: did you mean mach-lookup, mach-bootstrap, mach-cross-domain-lookup?
+```
+
+### Which profile a process has
+
+With `--process`, in an extracted IPSW, the executable is looked up by its path, name or signing identifier.
+Its profile is asked, and its entitlements and signing identifier settle the tests about them:
+
+```console
+$ ipsw-parser sb check extracted/ mach-lookup global-name=com.apple.tccd --process backboardd --no-platform
+builtin profile backboardd, mach-lookup: allow
+  allow  [decided by backboardd]
+    - always
+usr/libexec/backboardd: profile backboardd (entitlement), protobox None
+```
+
+The last line says how the profile is known. It comes from `Kernels/<name>/sandbox/processes.json`, which
+`extract` writes (and which `--process` writes on first use into an extraction which lacks it):
+
+| `certainty` | The profile is |
+| --- | --- |
+| `entitlement` | named by the code signature of the executable (`seatbelt-profiles`, `com.apple.private.sandbox.profile:embedded` or `com.apple.private.sandbox.profile`) |
+| `platform-rule` | the default the platform profile gives the executable, its rules being evaluated for its path, signing identifier and entitlements |
+| `none` | not found: the process is left to the platform profile, unless whoever spawns it gives it one |
+
+`protobox` is the protobox profile having the name or the signing identifier of the executable. That the
+kernel picks it this way is a guess.
+
+## Asking the other way: `sb who-can`
+
+```console
+$ ipsw-parser sb who-can extracted/ iokit-open-user-client iokit-registry-entry-class=IOSurfaceRootUserClient \
+    --no-extension --no-entitlement
+baseline: conditional
+  allow  [decided by baseline]
+    - (profile-flag "autobox-client-telemetry")
+AirTraffic: allow
+AutoFillHelper: conditional
+  allow  [decided by baseline]
+    - (profile-flag "autobox-client-telemetry")
+BTServer: allow
+...
+```
+
+It lists the profiles of a collection which allow the operation (80 here) or may (41), the latter with the
+ways of being allowed. It takes the options of `check`.
+
+## Browsing: `sb graph`
+
+```shell
+ipsw-parser sb graph extracted/ graph.html
+```
+
+Writes one self-contained page (17 MB for this kernelcache) to browse the decision graph of each operation
+of each profile: a test leads right when it matches and down when it does not, and selecting a node shows
+its arguments and the chain of tests leading to it. A `delegate` decision has a button opening the same
+operation in the parent profile.
+
+## Querying: `sb export`
+
+```shell
+ipsw-parser sb export extracted/ sandbox.sqlite
+```
+
+Writes the decision graphs as a SQLite database (75 MB here), with the executables of an extraction:
+
+| Table | Columns |
+| --- | --- |
+| `profile` | `id`, `collection`, `name`, `parent`, `enabled_flags` (a JSON array) |
+| `operation` | `profile`, `name`, `node`: the node the rules of an operation of a profile start at |
+| `node` | `id`, `collection`, `kind` (`filter` or `decision`), `filter`, `decision`, `modifiers` (a JSON array) |
+| `argument` | `node`, `text`: the SBPL source of each argument of a test, which matches when any of them does |
+| `edge` | `src`, `dst`, `branch`: `match`, `unmatch`, or `message-filter:<operation>` |
+| `process` | `path`, `name`, `signing_identifier`, `profile`, `source`, `certainty`, `protobox` |
+
+It is the graph as it is compiled. Whether a profile allows something is a question about the paths of that
+graph, which `check` and `who-can` answer: see [Answering queries](../internals/sandbox-queries.md).
