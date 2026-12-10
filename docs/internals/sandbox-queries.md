@@ -212,7 +212,7 @@ When that does not tell, both tests stay, so a compact way is the same set of pa
 than it needs.
 
 `where` is a `check` which keeps only the ways of allowing, compact, with no value given for the filter asked
-about (`path`, or `--of`). Its default `--limit` is 1000.
+about (`path`, or `--of`). Its default `--limit` is 10000.
 
 ## `who-can`
 

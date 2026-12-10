@@ -190,8 +190,8 @@ AppOption = Annotated[
 ]
 LimitOption = Annotated[int, typer.Option("--limit", help="How many ways of reaching its decisions an answer holds.")]
 JsonOption = Annotated[bool, typer.Option("--json", help="Print JSON.")]
-# The ways of being allowed are fewer than those of reaching every decision, but a profile may have many
-WHERE_LIMIT = 1000
+# The ways of being allowed are fewer than those of reaching every decision, but an app may look up hundreds of names
+WHERE_LIMIT = 10000
 # How many of what is unsettled an answer names, the JSON one naming them all
 UNSETTLED_SHOWN = 10
 
@@ -230,9 +230,9 @@ def _show_outcomes(outcomes: list[Outcome], indent: str, excepts: bool = False) 
         print(f"{indent}{' '.join([outcome.decision, *outcome.modifiers])}  [decided by {outcome.profile}]")
         for way in outcome.conditions:
             if excepts:
-                # The tests which must match, then those which must not
-                parts = [_argument(c) for c in way if c.matches] or ["anything"]
-                parts += [f"except {_argument(c)}" for c in way if not c.matches]
+                # The tests which must match, then those which must not, each with all its arguments
+                parts = [f"\n{indent}    or ".join(c.arguments) for c in way if c.matches] or ["anything"]
+                parts += [f"except {' or '.join(c.arguments)}" for c in way if not c.matches]
                 print(f"{indent}  - " + f"\n{indent}    ".join(parts))
                 continue
             parts = [("" if condition.matches else "not ") + _argument(condition) for condition in way]

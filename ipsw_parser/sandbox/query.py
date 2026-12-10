@@ -63,6 +63,8 @@ VALUE_FILTERS = frozenset({
     "xattr",
     "xpc-service-name",
 })
+# The filters testing something which has several names at once: an IOKit class, and those it inherits from
+SEVERAL_NAMES = frozenset({"iokit-registry-entry-class"})
 # How many ways of reaching its decisions an answer holds at most
 LIMIT = 64
 
@@ -211,6 +213,8 @@ def _known_start(kind: str, text: str) -> str:
 
 def disjoint(filter_name: str, first: str, second: str, variables: Mapping[str, str]) -> bool:
     """Return whether no value can match two arguments of a filter, when it can be told (False otherwise)."""
+    if filter_name in SEVERAL_NAMES:
+        return False
     region, other = _region(filter_name, first, variables), _region(filter_name, second, variables)
     if region is None or other is None:
         return False
@@ -299,6 +303,7 @@ class Query:
         self._flags = {flag for profile in graph.profiles for flag in profile.enabled_flags}
         self._enabled: tuple[set[str], set[str]] = (set(), set())
         self._memo: dict[tuple[str, int, Optional[str]], Reached] = {}
+        self._relations: dict[tuple[Any, str, str, str], bool] = {}
 
     # Deciding a test
 
@@ -381,8 +386,29 @@ class Query:
             reached[key] = alternatives
         return {key: alternatives for key, alternatives in reached.items() if alternatives}
 
-    @staticmethod
-    def _branch(condition: Condition, alternatives: list[Alternative], other: list[Alternative]) -> list[Alternative]:
+    def _relation(self, relation: Any, filter_name: str, first: str, second: str) -> bool:
+        key = (relation, filter_name, first, second)
+        if key not in self._relations:
+            self._relations[key] = relation(filter_name, first, second, self.variables)
+        return self._relations[key]
+
+    def _contradicts(self, condition: Condition, other: Condition) -> bool:
+        """Return whether no value can pass two tests of the same filter as they are told to."""
+        if condition.filter != other.filter or condition.filter not in VALUE_FILTERS:
+            return False
+        if condition.matches and other.matches:
+            return all(
+                self._relation(disjoint, condition.filter, a, b) for a in condition.arguments for b in other.arguments
+            )
+        if condition.matches == other.matches:
+            return False
+        inner, outer = (condition, other) if condition.matches else (other, condition)
+        # Every value the one which must match matches is one the other must not match
+        return all(any(self._relation(contains, inner.filter, a, b) for a in outer.arguments) for b in inner.arguments)
+
+    def _branch(
+        self, condition: Condition, alternatives: list[Alternative], other: list[Alternative]
+    ) -> list[Alternative]:
         """Return the ways of reaching a decision through a test which is not decided."""
         opposite = Condition(condition.filter, condition.arguments, not condition.matches)
         result: list[Alternative] = []
@@ -390,7 +416,7 @@ class Query:
             if alternative in other or condition in alternative:
                 # Reached whether the test matches or not, or it was already told to
                 result.append(alternative)
-            elif opposite not in alternative:
+            elif opposite not in alternative and not any(self._contradicts(condition, c) for c in alternative):
                 result.append((condition, *alternative))
         return result
 

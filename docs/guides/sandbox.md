@@ -177,7 +177,7 @@ That the container extension of an app covers its own container only is not some
 
 `where` answers the other question: for which paths a profile allows an operation. It lists each way of being
 allowed as the patterns the path matches, then those it must not match (`except`), leaving out the tests which
-cannot overlap the others:
+cannot overlap the others. Each argument of a test is printed, where `check` prints `(or N more)`:
 
 ```console
 $ ipsw-parser sb where extracted/ file-write-create vnode-type=REGULAR-FILE --as-third-party-app --no-platform

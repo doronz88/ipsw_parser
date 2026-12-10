@@ -333,6 +333,32 @@ def test_disjoint(first: str, second: str, expected: bool) -> None:
     assert disjoint("path", second, first, {}) is expected
 
 
+def test_a_class_has_several_names() -> None:
+    first, second = '(iokit-registry-entry-class "IOService")', '(iokit-registry-entry-class "IOSurfaceRoot")'
+    assert not disjoint("iokit-registry-entry-class", first, second, {})
+    assert disjoint("global-name", '(global-name "a")', '(global-name "b")', {})
+
+
+def test_a_way_no_value_can_take_is_left_out() -> None:
+    b = Builder()
+    allow, deny = b.decision("allow"), b.decision("deny")
+    # The compiled graph may test another name after one matched
+    second = b.test("global-name", ['(global-name "com.apple.b")'], allow, b.decision("allow", "(with report)"))
+    under = b.test("global-name", ['(global-name-prefix "com.apple.")'], deny, allow)
+    b.profile("p", {"mach-lookup": b.test("global-name", ['(global-name "com.apple.a")'], second, under)})
+
+    result = Query(b.graph).check("p", "mach-lookup")
+    ways = {(o.decision, tuple(o.modifiers)): _ways(o) for o in result.outcomes}
+    assert ways == {
+        ("allow", ("(with report)",)): [
+            [('(global-name "com.apple.a")', True), ('(global-name "com.apple.b")', False)]
+        ],
+        ("deny", ()): [[('(global-name "com.apple.a")', False), ('(global-name-prefix "com.apple.")', True)]],
+        # Not through a name being both com.apple.a and com.apple.b
+        ("allow", ()): [[('(global-name "com.apple.a")', False), ('(global-name-prefix "com.apple.")', False)]],
+    }
+
+
 def test_contains() -> None:
     assert contains("path", '(prefix "/private/var/")', '(regex #"^/private/var/mobile/[^/]+$")', {})
     assert contains("path", '(subpath "/private/var")', '(literal "/private/var")', {})
