@@ -129,6 +129,8 @@ names the close ones. A kernelcache or a profile in a format which is not suppor
 | `decompile_profile(blob, operations)` | The SBPL source of a single profile (the platform profile) |
 | `parse_graph(blob, operations)` | The decision graph, as it is compiled: a `Graph` of `GraphProfile` and `GraphNode` |
 | `Query(graph, ...)` | What is known about an operation, to ask the profiles of a graph: `check()`, `who_can()` |
+| `parse_violation(line)` | The `Violation` a line of the log reports, or `None` |
+| `find_release_of_kernel(version)` | The tables of the release of libsandbox a kernel goes with, by its version: a `KernelTables` |
 
 ```python
 from ipsw_parser.sandbox import decompile_collection, find_sandbox_data, parse_graph
@@ -141,3 +143,22 @@ graph.nodes[root]  # a test (filter, arguments, match, unmatch) or a decision
 ```
 
 The formats behind these are described in [the compiled profile format](../internals/sandbox-format.md).
+
+A device's kernel logs each operation a sandbox denies, such as `Autobox: dasd(87) deny(1) syscall-mig 133`
+(`pymobiledevice3 syslog live` shows them). A system call, Mach trap or MIG routine is logged as a number,
+which the tables of the release of libsandbox the kernel goes with name. They are found by the version of the
+kernel alone: the `osversion` of a stackshot of the device
+(`pymobiledevice3 developer dvt core-profile-session stackshot --out FILE`). It has to be the kernel the device
+runs: a research VM such as a vphone runs the kernel of another OS under iOS, which numbers them differently.
+
+```python
+from ipsw_parser.sandbox import find_release_of_kernel, parse_violation
+
+tables = find_release_of_kernel("Darwin Kernel Version 25.4.0: ...")
+tables.ios  # '26.4', the release of iOS the kernel goes with
+tables.known  # False when the kernel is newer than the tables, which a later release may have changed
+release = tables.release
+violation = parse_violation("Autobox: dasd(87) deny(1) syscall-mig 133")
+violation.argument_name(release)  # 'io_service_get_matching_services_bin'
+violation.explain(release)  # the line, with the name after the number
+```
