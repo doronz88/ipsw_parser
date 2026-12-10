@@ -110,6 +110,9 @@ class Release(NamedTuple):
 
     # The releases of macOS the tables are those of
     source: str
+    # The first and the last release of iOS whose kernel was found to have these operations
+    first_ios: str
+    last_ios: str
     # The layout of a profile: 0, or 1 until iOS 17 (no profile flag), or 2 until iOS 16.3 (no profile flag, and a
     # table of the names of the entitlements)
     layout: int
@@ -483,7 +486,12 @@ def render(releases: dict[str, Release], sidecar: dict[str, Any]) -> str:
     lines: list[str] = []
     for key in keys:
         release, (first, last) = releases[key], sidecar[key]["ios"]
-        lines += [f"    # iOS {first} to {last}", f"    {key!r}: Release(", f"        source={release.source!r},"]
+        lines += [
+            f"    {key!r}: Release(",
+            f"        source={release.source!r},",
+            f"        first_ios={first!r},",
+            f"        last_ios={last!r},",
+        ]
         lines += [f"        layout={release.layout!r},", "        filters=["]
         lines += [
             "            None," if f is None else f"            ({f[0]!r}, {f[1]}, {shared(f[2])}),"
@@ -592,6 +600,8 @@ def add(arguments: argparse.Namespace) -> int:
     else:
         releases[key] = Release(
             "",
+            ios,
+            ios,
             layout,
             tables["filters"],
             tables["network"],
@@ -602,7 +612,7 @@ def add(arguments: argparse.Namespace) -> int:
     entry["macos"] = sorted({(version, build), *map(tuple, entry["macos"])}, key=lambda release: order(release[0]))
     entry["macos"] = [list(release) for release in entry["macos"]]
     entry["ios"] = [min(entry["ios"][0], ios, key=order), max(entry["ios"][1], ios, key=order)]
-    releases[key] = releases[key]._replace(source=source_of(entry))
+    releases[key] = releases[key]._replace(source=source_of(entry), first_ios=entry["ios"][0], last_ios=entry["ios"][1])
     write(releases, sidecar)
 
     print(f"iOS {ios}: {len(data.operations)} operations, layout {layout}, tables of {source_of(entry)}")

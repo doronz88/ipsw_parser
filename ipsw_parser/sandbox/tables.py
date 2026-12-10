@@ -20,6 +20,9 @@ class Release(NamedTuple):
 
     # The releases of macOS the tables are those of
     source: str
+    # The first and the last release of iOS whose kernel was found to have these operations
+    first_ios: str
+    last_ios: str
     # The layout of a profile: 0, or 1 until iOS 17 (no profile flag), or 2 until iOS 16.3 (no profile flag, and a
     # table of the names of the entitlements)
     layout: int
@@ -148,9 +151,10 @@ _ALIASES_103: Aliases = [('traversed-dotdots', 1), ('followed-symlinks', 2), ('a
 
 # By the SHA-1 of the names of the operations, one per line
 RELEASES: dict[str, Release] = {
-    # iOS 16.0 to 16.3.1
     'ae108a88d9f102f340e1e98f31356c0eb3ea4fdc': Release(
         source='macOS 13.0 (22A380), 13.1 (22C65), 13.2 (22D49), 13.2.1 (22D68)',
+        first_ios='16.0',
+        last_ios='16.3.1',
         layout=2,
         filters=[
             None,
@@ -465,9 +469,10 @@ RELEASES: dict[str, Release] = {
             3: ['mach-task-special-port*'],
         },
     ),
-    # iOS 16.4 to 16.6.1
     '68202ace2b44dffb43f3f88689b3a753163d6c17': Release(
         source='macOS 13.3 (22E252), 13.5.2 (22G91)',
+        first_ios='16.4',
+        last_ios='16.6.1',
         layout=1,
         filters=[
             None,
@@ -784,9 +789,10 @@ RELEASES: dict[str, Release] = {
             3: ['mach-task-special-port*', 'syscall-mig'],
         },
     ),
-    # iOS 17.0 to 17.0.3
     'e833dbc4ee5ba0a91bdc746742645dfa4fa0b7d3': Release(
         source='macOS 14.0 (23A344)',
+        first_ios='17.0',
+        last_ios='17.0.3',
         layout=1,
         filters=[
             None,
@@ -1107,9 +1113,10 @@ RELEASES: dict[str, Release] = {
             3: ['file-lock', 'mach-task-special-port*', 'syscall-mig'],
         },
     ),
-    # iOS 17.1 to 17.3.1
     'b8c93130c0dc640eacdfe6e533c5cadecf180b61': Release(
         source='macOS 14.1 (23B74), 14.2 (23C64), 14.3 (23D56), 14.3.1 (23D60)',
+        first_ios='17.1',
+        last_ios='17.3.1',
         layout=1,
         filters=[
             None,
@@ -1431,9 +1438,10 @@ RELEASES: dict[str, Release] = {
             3: ['file-lock', 'mach-task-special-port*', 'syscall-mig'],
         },
     ),
-    # iOS 17.4 to 17.7
     'a9b0c3c44fcaa20fce867c018b839086fb468997': Release(
         source='macOS 14.4 (23E214), 14.5 (23F79), 14.6.1 (23G93)',
+        first_ios='17.4',
+        last_ios='17.7',
         layout=1,
         filters=[
             None,
@@ -1757,9 +1765,10 @@ RELEASES: dict[str, Release] = {
             3: ['file-lock', 'mach-task-special-port*', 'syscall-mig'],
         },
     ),
-    # iOS 18.0 to 18.3.2
     '12b590b071d78ca22f8d4c7a022295e0b3f62d34': Release(
         source='macOS 15.0 (24A335), 15.1 (24B83), 15.2 (24C101), 15.3 (24D60), 15.3.2 (24D81)',
+        first_ios='18.0',
+        last_ios='18.3.2',
         layout=0,
         filters=[
             None,
@@ -2091,9 +2100,10 @@ RELEASES: dict[str, Release] = {
             3: ['file-lock', 'mach-task-exception-port-set', 'mach-task-special-port*', 'sandbox-check', 'syscall-mig'],
         },
     ),
-    # iOS 18.4 to 18.6.2
     '605f238f4b738e186d00ee20e96f15bbf8833456': Release(
         source='macOS 15.4 (24E248), 15.5 (24F74), 15.6.1 (24G90)',
+        first_ios='18.4',
+        last_ios='18.6.2',
         layout=0,
         filters=[
             None,
@@ -2425,9 +2435,10 @@ RELEASES: dict[str, Release] = {
             3: ['file-lock', 'mach-task-exception-port-set', 'mach-task-special-port*', 'process-info-sandbox-container', 'sandbox-check', 'syscall-mig'],
         },
     ),
-    # iOS 26.0 to 26.3.1
     '4e03b465a6a1ed562f9e527d512f794d2895bdf9': Release(
         source='macOS 26.0 (25A354), 26.1 (25B78), 26.3.1 (25D2128)',
+        first_ios='26.0',
+        last_ios='26.3.1',
         layout=0,
         filters=[
             None,
@@ -2768,9 +2779,10 @@ RELEASES: dict[str, Release] = {
             3: ['consume-extension', 'file-lock', 'mach-task-exception-port-set', 'mach-task-special-port*', 'process-info-sandbox-container', 'process-iopolicy*', 'sandbox-check', 'syscall-mig'],
         },
     ),
-    # iOS 26.4 to 26.6.2
     '16011a5721dddc289590d4b402957e910c9fc552': Release(
         source='macOS 26.4 (25E246), 26.6.2 (25G83)',
+        first_ios='26.4',
+        last_ios='26.6.2',
         layout=0,
         filters=[
             None,
@@ -3116,9 +3128,10 @@ RELEASES: dict[str, Release] = {
             3: ['consume-extension', 'file-graft', 'file-lock', 'file-ungraft', 'mach-task-exception-port-set', 'mach-task-special-port*', 'process-info-sandbox-container', 'process-iopolicy*', 'sandbox-check', 'syscall-mig'],
         },
     ),
-    # iOS 27.0 to 27.3
     'fdd6c178d62d5427fe4fd84e35af5bb401fb164a': Release(
         source='macOS 27.0 (26A428), 27.2.1 (26B131)',
+        first_ios='27.0',
+        last_ios='27.3',
         layout=0,
         filters=[
             None,
