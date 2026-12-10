@@ -108,6 +108,10 @@ builtin profile backboardd, mach-lookup: conditional
     - not (profile-flag "autobox-client-telemetry")
 ```
 
+`--extension CLASS` says which extensions the process holds, and that it holds no other: an `extension` test
+matches when it names one of them and does not otherwise. An `extension-class` test does not match when none of
+them is of its class, and is left undecided when one is, which extension it is tested on not being known.
+
 `--no-extension` is `--without extension` (the process holds no sandbox extension), and `--no-entitlement` says
 that it has none of the entitlements which are tested. Without these three options, the same query lists a
 dozen ways, most of them through an extension the process might hold.
@@ -185,6 +189,30 @@ $ ipsw-parser sb check EXTRACTED mach-lookup global-name=com.apple.no.such --pro
 
 The walk is memoised per node and does not recurse, so a query takes about a second whatever the profile; most
 of that second is reading the kernelcache.
+
+## What is unsettled
+
+A conditional answer ends with what its ways depend on: `FILTER=` for a value which was not given, `${NAME}` for
+a variable of a pattern which was not given, and the SBPL source of any other argument, for `--assume`. The
+JSON answer has all of them in `unsettled`; the text one names the first ten.
+
+## Compact ways, and `where`
+
+A way lists every test on the way to its decision, the tests which must not match included: most are what led
+past the rules before. `--compact` leaves out:
+
+- a test which must not match, when one which must match rules out that it does: `not (literal "/dev/null")`
+  next to `(subpath "/private/var")`;
+- a test which must match, when another which must match tells that it does: `(prefix "/private/var/")` next
+  to `(regex #"^/private/var/mobile/...")`.
+
+Two patterns are told apart by their literal start: a literal, prefix or subpath text, or the characters of a
+regex up to its first special one (none when the regex is not anchored, or has an alternative at its top).
+When that does not tell, both tests stay, so a compact way is the same set of paths, at most written longer
+than it needs.
+
+`where` is a `check` which keeps only the ways of allowing, compact, with no value given for the filter asked
+about (`path`, or `--of`). Its default `--limit` is 1000.
 
 ## `who-can`
 

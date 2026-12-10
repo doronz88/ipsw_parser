@@ -17,8 +17,9 @@ from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn
 from ipsw_parser.build_identity import _decode_sandbox_profiles  # pyright: ignore[reportPrivateUsage]
 from ipsw_parser.ipsw import IPSW
 from ipsw_parser.sandbox import Sandbox
-from ipsw_parser.sandbox.query import LIMIT, VALUE_FILTERS, Outcome, Result
+from ipsw_parser.sandbox.query import LIMIT, VALUE_FILTERS, Condition, Outcome, Result
 from ipsw_parser.sandbox.report import COLLECTIONS, SCHEMA_HELP
+from ipsw_parser.sandbox.sandbox import THIRD_PARTY_APP
 
 ansilogs.install(logging.DEBUG)
 
@@ -160,8 +161,39 @@ NoExtensionOption = Annotated[bool, typer.Option("--no-extension", help="The pro
 NoEntitlementOption = Annotated[
     bool, typer.Option("--no-entitlement", help="The process has none of the entitlements which are tested.")
 ]
+ExtensionOption = Annotated[
+    Optional[list[str]],
+    typer.Option(
+        "--extension",
+        metavar="CLASS",
+        help="The process holds a sandbox extension of this class, and none of the other classes. Repeat it for "
+        "each one it holds.",
+    ),
+]
+CompactOption = Annotated[
+    bool,
+    typer.Option(
+        "--compact",
+        help="Leave out of each way the tests its other tests settle: a path which must not be /dev/null, when it "
+        "must be under /private/var, for instance.",
+    ),
+]
+AppOption = Annotated[
+    bool,
+    typer.Option(
+        "--as-third-party-app",
+        help="Ask as an app the App Store installs: the container profile (unless --profile), no entitlement, not "
+        "Apple-signed nor a platform binary, holding the extension com.apple.sandbox.container only, a signing "
+        "identifier no rule names, HOME, FRONT_USER_HOME and ANY_USER_HOME being /private/var/mobile. What is "
+        "given otherwise wins.",
+    ),
+]
 LimitOption = Annotated[int, typer.Option("--limit", help="How many ways of reaching its decisions an answer holds.")]
 JsonOption = Annotated[bool, typer.Option("--json", help="Print JSON.")]
+# The ways of being allowed are fewer than those of reaching every decision, but a profile may have many
+WHERE_LIMIT = 1000
+# How many of what is unsettled an answer names, the JSON one naming them all
+UNSETTLED_SHOWN = 10
 
 
 @contextlib.contextmanager
@@ -188,27 +220,77 @@ def _values(items: Optional[list[str]]) -> dict[str, list[str]]:
     return values
 
 
-def _show_outcomes(outcomes: list[Outcome], indent: str) -> None:
+def _argument(condition: Condition) -> str:
+    more = len(condition.arguments) - 1
+    return condition.arguments[0] + (f" (or {more} more)" if more else "")
+
+
+def _show_outcomes(outcomes: list[Outcome], indent: str, excepts: bool = False) -> None:
     for outcome in outcomes:
         print(f"{indent}{' '.join([outcome.decision, *outcome.modifiers])}  [decided by {outcome.profile}]")
         for way in outcome.conditions:
-            parts = [
-                ("" if condition.matches else "not ")
-                + condition.arguments[0]
-                + (f" (or {len(condition.arguments) - 1} more)" if len(condition.arguments) > 1 else "")
-                for condition in way
-            ]
+            if excepts:
+                # The tests which must match, then those which must not
+                parts = [_argument(c) for c in way if c.matches] or ["anything"]
+                parts += [f"except {_argument(c)}" for c in way if not c.matches]
+                print(f"{indent}  - " + f"\n{indent}    ".join(parts))
+                continue
+            parts = [("" if condition.matches else "not ") + _argument(condition) for condition in way]
             print(f"{indent}  - " + (f"\n{indent}    and ".join(parts) if parts else "always"))
         for operation, filtered in outcome.message_filters.items():
             print(f"{indent}  message filter of {operation}:")
-            _show_outcomes(filtered, indent + "    ")
+            _show_outcomes(filtered, indent + "    ", excepts)
+
+
+def _show_unsettled(result: Result, indent: str) -> None:
+    if result.unsettled:
+        shown = ", ".join(result.unsettled[:UNSETTLED_SHOWN])
+        more = len(result.unsettled) - UNSETTLED_SHOWN
+        print(
+            f"{indent}unsettled (FILTER=VALUE, --var, --assume, --extension): {shown}" + f" ({more} more)" * (more > 0)
+        )
 
 
 def _show(collection: str, result: Result, limit: int) -> None:
     print(f"{collection} profile {result.profile}, {result.operation}: {result.verdict}")
     _show_outcomes(result.outcomes, "  ")
+    if result.verdict == "conditional":
+        _show_unsettled(result, "  ")
     if result.truncated:
         print(f"  ... and more than --limit {limit} ways: raise it, or tell more (FILTER=VALUE, --var, --assume)")
+
+
+def _options(
+    values: Optional[list[str]],
+    var: Optional[list[str]],
+    assume: Optional[list[str]],
+    assume_not: Optional[list[str]],
+    extension: Optional[list[str]],
+    no_extension: bool,
+    app: bool = False,
+) -> tuple[dict[str, list[str]], dict[str, Any]]:
+    """Return the values a query is asked with, and its other options, those of --as-third-party-app included."""
+    tested = _values(values)
+    variables = dict(_pairs(var, "NAME=VALUE"))
+    assumed, not_assumed = list(assume or ()), list(assume_not or ())
+    extensions = extension or None
+    if app:
+        for name, value in THIRD_PARTY_APP["values"].items():
+            tested.setdefault(name, value)
+        variables = {**THIRD_PARTY_APP["variables"], **variables}
+        # What is given otherwise wins
+        assumed += [a for a in THIRD_PARTY_APP["assume"] if a not in not_assumed]
+        not_assumed += [a for a in THIRD_PARTY_APP["assume_not"] if a not in assumed]
+        if extensions is None and not no_extension:
+            extensions = THIRD_PARTY_APP["extensions"]
+    options = {
+        "variables": variables,
+        "assume": assumed,
+        "assume_not": not_assumed,
+        "extensions": extensions,
+        "no_extension": no_extension,
+    }
+    return tested, options
 
 
 def _result(collection: str, result: Result) -> dict[str, Any]:
@@ -301,6 +383,18 @@ def sb_check(
     platform: Annotated[
         bool, typer.Option(help="Ask the platform profile as well: it applies to every process.")
     ] = True,
+    extension: ExtensionOption = None,
+    app: AppOption = False,
+    compact: CompactOption = False,
+    each: Annotated[
+        Optional[list[str]],
+        typer.Option(
+            "--each",
+            metavar="FILTER=VALUE",
+            help="Ask once for each of these values, along with FILTER=VALUE, and print a verdict for each: "
+            "--each path=/a --each path=/b.",
+        ),
+    ] = None,
     limit: LimitOption = LIMIT,
     as_json: JsonOption = False,
 ) -> None:
@@ -308,32 +402,57 @@ def sb_check(
     Tell what a profile decides about an operation, by walking its compiled rules.
 
     The verdict is allow, deny, or conditional: each decision which can be reached is then listed with the tests
-    it depends on, which nothing given here settles. A decision which is delegated is the one of the parent profile.
+    it depends on, which nothing given here settles, and the answer ends with what could settle them. A decision
+    which is delegated is the one of the parent profile.
     """
+    if app and process is not None:
+        raise typer.BadParameter("--as-third-party-app is about an app which is not in the IPSW: no --process")
+    tested, options = _options(values, var, assume, assume_not, extension, no_extension, app)
+    if app and profile is None:
+        profile = THIRD_PARTY_APP["profile"]
+    asked = [(f"{name}={value}", {**tested, name: [value]}) for name, value in _pairs(each, "FILTER=VALUE")] or [
+        (None, tested)
+    ]
     with _usage():
         source = Sandbox.open(target, kernel)
         entry = source.process(process) if process is not None else None
-        answers = source.check(
-            operation,
-            _values(values),
-            profile=profile,
-            process=process,
-            collection=profile_type,
-            platform=platform,
-            variables=dict(_pairs(var, "NAME=VALUE")),
-            assume=assume or (),
-            assume_not=assume_not or (),
-            without=without or (),
-            no_extension=no_extension,
-            no_entitlement=no_entitlement,
-            limit=limit,
-        )
+        answers = [
+            (
+                label,
+                source.check(
+                    operation,
+                    asked_values,
+                    profile=profile,
+                    process=process,
+                    collection=profile_type,
+                    platform=platform,
+                    without=without or (),
+                    no_entitlement=no_entitlement or app,
+                    limit=limit,
+                    compact=compact,
+                    **options,
+                ),
+            )
+            for label, asked_values in asked
+        ]
     if as_json:
-        results = [_result(collection, result) for collection, result in answers.items()]
+        results = [
+            {**({"value": label} if label is not None else {}), **_result(collection, result)}
+            for label, answer in answers
+            for collection, result in answer.items()
+        ]
         print(json.dumps({"kernel": source.name, "process": entry, "results": results}, indent=1))
         return
-    for collection, result in answers.items():
-        _show(collection, result, limit)
+    for label, answer in answers:
+        if label is None:
+            for collection, result in answer.items():
+                _show(collection, result, limit)
+            continue
+        verdicts = ", ".join(f"{collection} {result.profile} {result.verdict}" for collection, result in answer.items())
+        print(f"{label}: {verdicts}")
+        for collection, result in answer.items():
+            if result.verdict == "conditional":
+                _show_unsettled(result, f"  {collection} ")
     if entry is not None:
         print(f"{entry['path']}: profile {entry['profile']} ({entry['certainty']}), protobox {entry['protobox']}")
 
@@ -351,6 +470,8 @@ def sb_who_can(
     no_extension: NoExtensionOption = False,
     no_entitlement: NoEntitlementOption = False,
     without: WithoutOption = None,
+    extension: ExtensionOption = None,
+    compact: CompactOption = False,
     limit: LimitOption = LIMIT,
     as_json: JsonOption = False,
 ) -> None:
@@ -359,19 +480,18 @@ def sb_who_can(
 
     --no-extension and --no-entitlement leave out what needs a sandbox extension or an entitlement.
     """
+    tested, options = _options(values, var, assume, assume_not, extension, no_extension)
     with _usage():
         source = Sandbox.open(target, kernel)
         results = source.who_can(
             operation,
-            _values(values),
+            tested,
             collection=profile_type,
-            variables=dict(_pairs(var, "NAME=VALUE")),
-            assume=assume or (),
-            assume_not=assume_not or (),
             without=without or (),
-            no_extension=no_extension,
             no_entitlement=no_entitlement,
             limit=limit,
+            compact=compact,
+            **options,
         )
     if as_json:
         print(json.dumps({"kernel": source.name, "results": [_result(profile_type, r) for r in results]}, indent=1))
@@ -380,6 +500,79 @@ def sb_who_can(
         print(f"{result.profile}: {result.verdict}")
         if result.verdict != "allow":
             _show_outcomes([outcome for outcome in result.outcomes if outcome.decision == "allow"], "  ")
+
+
+@sb.command("where")
+def sb_where(
+    target: SandboxArgument,
+    operation: OperationArgument,
+    values: ValuesArgument = None,
+    profile: Annotated[Optional[str], typer.Option("--profile", help="The profile to ask.")] = None,
+    process: Annotated[
+        Optional[str],
+        typer.Option("--process", help="The executable to ask the profile of, as `check` does."),
+    ] = None,
+    of: Annotated[str, typer.Option("--of", help="The filter whose values are asked about.")] = "path",
+    kernel: KernelOption = None,
+    profile_type: TypeOption = "builtin",
+    var: VarOption = None,
+    assume: AssumeOption = None,
+    assume_not: AssumeNotOption = None,
+    no_extension: NoExtensionOption = False,
+    no_entitlement: NoEntitlementOption = False,
+    without: WithoutOption = None,
+    platform: Annotated[
+        bool, typer.Option(help="Ask the platform profile as well: it applies to every process.")
+    ] = True,
+    extension: ExtensionOption = None,
+    app: AppOption = False,
+    limit: Annotated[
+        int, typer.Option("--limit", help="How many ways of being allowed an answer holds.")
+    ] = WHERE_LIMIT,
+    as_json: JsonOption = False,
+) -> None:
+    """
+    Tell where a profile allows an operation: the paths (or the values of --of), as the patterns they match.
+
+    Each way of being allowed lists the patterns the value matches, then those it must not ("except"), leaving out
+    those which cannot overlap the first ones. Its other tests are what nothing given here settles, listed at the end:
+    settle them (FILTER=VALUE, --var, --assume, --extension, --as-third-party-app) for an answer about the paths only.
+    """
+    if app and process is not None:
+        raise typer.BadParameter("--as-third-party-app is about an app which is not in the IPSW: no --process")
+    tested, options = _options(values, var, assume, assume_not, extension, no_extension, app)
+    if app and profile is None:
+        profile = THIRD_PARTY_APP["profile"]
+    with _usage():
+        source = Sandbox.open(target, kernel)
+        entry = source.process(process) if process is not None else None
+        answers = source.where(
+            operation,
+            tested,
+            of=of,
+            profile=profile,
+            process=process,
+            collection=profile_type,
+            platform=platform,
+            without=without or (),
+            no_entitlement=no_entitlement or app,
+            limit=limit,
+            **options,
+        )
+    if as_json:
+        results = [{"collection": collection, **dataclasses.asdict(result)} for collection, result in answers.items()]
+        print(json.dumps({"kernel": source.name, "process": entry, "of": of, "results": results}, indent=1))
+        return
+    for collection, result in answers.items():
+        print(f"{collection} profile {result.profile}, {result.operation}: where it is allowed")
+        if not result.outcomes:
+            print("  nowhere")
+        _show_outcomes(result.outcomes, "  ", excepts=True)
+        _show_unsettled(result, "  ")
+        if result.truncated:
+            print(f"  ... and more than --limit {limit} ways: raise it, or tell more (FILTER=VALUE, --var, --assume)")
+    if entry is not None:
+        print(f"{entry['path']}: profile {entry['profile']} ({entry['certainty']}), protobox {entry['protobox']}")
 
 
 @sb.command("graph")

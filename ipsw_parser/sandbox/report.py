@@ -183,6 +183,9 @@ The commands take this directory, an `.ipsw` or a kernelcache; `--json` is for t
 # What a profile, or the profile of a process, decides
 ipsw-parser sb check . --profile backboardd mach-lookup global-name=com.apple.tccd{choose}
 ipsw-parser sb check . --process backboardd file-write-data path=/private/var/tmp/x vnode-type=REGULAR-FILE{choose}
+# Where it allows an operation, and several paths at once, as an app the App Store installs
+ipsw-parser sb where . --as-third-party-app file-write-create vnode-type=REGULAR-FILE{choose}
+ipsw-parser sb check . --as-third-party-app file-write-create --each path=/a --each path=/b{choose}
 # Which profiles allow it; --no-extension and --no-entitlement leave out what needs one
 ipsw-parser sb who-can . mach-lookup global-name=com.apple.tccd --no-extension{choose}
 # The names to ask with
@@ -198,12 +201,14 @@ ipsw-parser sb export . sandbox.sqlite{choose}
 `iokit-registry-entry-class`, `sysctl-name`, `preference-domain`, `notification-name`, `syscall-number`,
 `vnode-type`... (`sb check --help` lists them). `--var HOME=/private/var/mobile` gives the `${{HOME}}` of the
 patterns. `--assume '(system-attribute internal-build)'` and `--assume-not ...` settle one argument.
+`--extension CLASS` says the process holds this extension and no other.
 
 ## Reading an answer
 
 - The verdict is `allow`, `deny`, or `conditional`: the answer then lists each decision which can be reached
-  and the tests it depends on. Those tests cannot be known from the files (the extensions a process holds,
-  the state of the device...). They are not guessed: do not guess them either, report them.
+  and the tests it depends on, and its `unsettled` line names what would settle them. Those tests cannot be
+  known from the files (the extensions a process holds, the state of the device...). They are not guessed: do
+  not guess them either, report them.
 - With `--process`, the entitlements and the signing identifier of the executable are read, which settles the
   tests about them.
 - `delegate` means the profile leaves the decision to its parent profile (`baseline` for most). `check`

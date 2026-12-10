@@ -108,6 +108,8 @@ class Result:
     outcomes: list[Outcome]
     #: Whether some ways of reaching the decisions were left out, there being more than the limit
     truncated: bool = False
+    #: What the query could tell to settle the conditions: ``FILTER=``, ``${NAME}``, or an argument
+    unsettled: list[str] = field(default_factory=lambda: [])
 
     @property
     def verdict(self) -> str:
@@ -160,6 +162,79 @@ def match_text(kind: str, pattern: str, value: str, variables: Mapping[str, str]
     return None
 
 
+def _start(kind: str, text: str) -> str:
+    """Return what every value a pattern matches starts with."""
+    if kind != "regex":
+        return text.rstrip("/") if kind == "subpath" else text
+    if not text.startswith("^"):
+        return ""
+    start, i, depth, escaped, bracket = "", 1, 0, False, False
+    # An alternative at the top of the regex is another start
+    for char in text:
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif bracket or char == "[":
+            bracket = char != "]"
+        elif char in "()":
+            depth += 1 if char == "(" else -1
+        elif char == "|" and depth == 0:
+            return ""
+    while i < len(text):
+        char = text[i]
+        if char == "\\" and i + 1 < len(text) and not text[i + 1].isalnum():
+            char, i = text[i + 1], i + 1
+        elif char in ".[]()*+?{}|$^\\":
+            return start
+        if i + 1 < len(text) and text[i + 1] in "*?{":
+            # The character may be missing
+            return start
+        start, i = start + char, i + 1
+    return start
+
+
+def _region(filter_name: str, argument: str, variables: Mapping[str, str]) -> Optional[tuple[str, str]]:
+    """Return the kind (literal, prefix, subpath or regex) and the text of the pattern of an argument, if it has one."""
+    head, items = read_argument(argument)
+    kind = head if filter_name == "path" else {filter_name: "literal", f"{filter_name}-prefix": "prefix"}.get(head)
+    kind = "regex" if head == f"{filter_name}-regex" else kind
+    if kind not in ("literal", "prefix", "subpath", "regex") or len(items) != 1:
+        return None
+    return kind, _VARIABLE.sub(lambda name: variables.get(name.group()[2:-1], name.group()), items[0][1])
+
+
+def _known_start(kind: str, text: str) -> str:
+    variable = _VARIABLE.search(text)
+    return _start(kind, text[: variable.start()] if variable else text)
+
+
+def disjoint(filter_name: str, first: str, second: str, variables: Mapping[str, str]) -> bool:
+    """Return whether no value can match two arguments of a filter, when it can be told (False otherwise)."""
+    region, other = _region(filter_name, first, variables), _region(filter_name, second, variables)
+    if region is None or other is None:
+        return False
+    for (kind, text), (other_kind, other_text) in ((region, other), (other, region)):
+        if kind == "literal" and not _VARIABLE.search(text):
+            return match_text(other_kind, other_text, text, {}) is False
+    starts = [_known_start(*region), _known_start(*other)]
+    return not (starts[0].startswith(starts[1]) or starts[1].startswith(starts[0]))
+
+
+def contains(filter_name: str, outer: str, inner: str, variables: Mapping[str, str]) -> bool:
+    """Return whether every value matching an argument of a filter matches another, when it can be told."""
+    region, inner_region = _region(filter_name, outer, variables), _region(filter_name, inner, variables)
+    if region is None or inner_region is None or _VARIABLE.search(region[1]):
+        return False
+    (kind, text), (inner_kind, inner_text) = region, inner_region
+    if inner_kind == "literal" and not _VARIABLE.search(inner_text):
+        return match_text(kind, text, inner_text, {}) is True
+    start = _known_start(inner_kind, inner_text)
+    if kind == "prefix":
+        return start.startswith(text)
+    return kind == "subpath" and start.startswith(text.rstrip("/") + "/")
+
+
 def _match_symbol(symbol: str, value: str) -> Optional[bool]:
     if symbol == value:
         return True
@@ -187,6 +262,9 @@ class Query:
     :param filters: Whether the filters whose name starts with a prefix match, by this prefix.
     :param variables: The value of the ``${NAME}`` variables of the patterns.
     :param entitlements: The entitlements of the process, if they are known.
+    :param extensions: The classes of the sandbox extensions the process holds, if they are known: it holds no other.
+    :param compact: Leave out of a way of reaching a decision the tests which must not match, when another test of
+        it rules out that they do.
     """
 
     def __init__(
@@ -198,6 +276,8 @@ class Query:
         variables: Optional[Mapping[str, str]] = None,
         entitlements: Optional[Mapping[str, Any]] = None,
         limit: int = LIMIT,
+        extensions: Optional[Iterable[str]] = None,
+        compact: bool = False,
     ) -> None:
         self.graph = graph
         self.values = {name: list(items) for name, items in (values or {}).items()}
@@ -211,6 +291,8 @@ class Query:
         self.variables = dict(variables or {})
         self.entitlements = entitlements
         self.limit = limit
+        self.extensions = None if extensions is None else frozenset(extensions)
+        self.compact = compact
         self.truncated = False
         self._profiles = {profile.name: profile for profile in graph.profiles}
         # The flags a profile may enable, and those the profile which is asked about does (itself, an ancestor)
@@ -254,6 +336,11 @@ class Query:
             return True if flag in own else None if flag in inherited or flag not in self._flags else False
         if "entitlement" in name:
             return self._entitlement(name, head, items, loaded)
+        if self.extensions is not None and name in ("extension", "extension-class") and items:
+            kind = "prefix" if head.endswith("-prefix") else "literal"
+            held = _any(match_text(kind, text, e, {}) for _, text in items for e in self.extensions)
+            # Which of the extensions which are held a class is tested on is not known
+            return held if name == "extension" or held is False else None
         values = self.values.get(name)
         if values is None or not items:
             return None
@@ -374,12 +461,59 @@ class Query:
                     for operation, root in node.message_filters
                 }
                 outcomes[key] = Outcome(node.decision, list(node.modifiers), owner, [], filters)
-            outcomes[key].conditions += [list(way) for way in alternatives if list(way) not in outcomes[key].conditions]
+            ways = [self._simplify(list(way)) if self.compact else list(way) for way in alternatives]
+            outcomes[key].conditions += [
+                list(way) for way in dict.fromkeys(map(tuple, ways)) if list(way) not in outcomes[key].conditions
+            ]
         return list(outcomes.values())
 
-    def check(self, profile: str, operation: str) -> Result:
+    def _simplify(self, way: list[Condition]) -> list[Condition]:
+        """
+        Leave out the tests which must not match, when one which must match rules out that they do, and those which
+        must match, when another which must match tells they do.
+        """
+
+        def related(first: Condition, second: Condition, relation: Any) -> bool:
+            # A condition matches when any of its arguments does
+            return first.filter == second.filter and all(
+                any(relation(first.filter, a, b, self.variables) for a in first.arguments) for b in second.arguments
+            )
+
+        def disjoint_conditions(first: Condition, second: Condition) -> bool:
+            return all(disjoint(first.filter, a, b, self.variables) for a in first.arguments for b in second.arguments)
+
+        kept = list(way)
+        for condition in way:
+            others = [other for other in kept if other.matches and other is not condition]
+            if condition.matches:
+                # Every value the other matches matches this one
+                implied = any(related(condition, other, contains) for other in others)
+            else:
+                implied = any(disjoint_conditions(condition, other) for other in others)
+            if implied:
+                kept.remove(condition)
+        return kept
+
+    def _unsettled(self, outcomes: list[Outcome]) -> list[str]:
+        found: dict[str, None] = {}
+        for outcome in outcomes:
+            for way in outcome.conditions:
+                for condition in way:
+                    given = condition.filter not in VALUE_FILTERS or condition.filter in self.values
+                    if not given:
+                        found[f"{condition.filter}="] = None
+                    for argument in condition.arguments:
+                        names = [n for n in _VARIABLE.findall(argument) if n[2:-1] not in self.variables]
+                        found.update(dict.fromkeys(names or ([argument] if given else [])))
+            for filtered in outcome.message_filters.values():
+                found.update(dict.fromkeys(self._unsettled(filtered)))
+        return list(found)
+
+    def check(self, profile: str, operation: str, decision: Optional[str] = None) -> Result:
         """
         Return what a profile decides about an operation.
+
+        :param decision: Keep only the ways of reaching this decision (allow, deny...).
 
         :raises KeyError: if the graph has no such profile, or the profile no such operation.
         """
@@ -396,7 +530,8 @@ class Query:
             ancestor = self._profiles.get(ancestor.parent or "")
         self._enabled = (set(subject.enabled_flags), inherited)
         outcomes = self._outcomes(subject, self._resolve(subject, operation, subject.operations[operation]))
-        return Result(profile, operation, outcomes, self.truncated)
+        outcomes = [outcome for outcome in outcomes if decision in (None, outcome.decision)]
+        return Result(profile, operation, outcomes, self.truncated, self._unsettled(outcomes))
 
     def who_can(self, operation: str) -> list[Result]:
         """Return the answer of each profile which may allow an operation."""
