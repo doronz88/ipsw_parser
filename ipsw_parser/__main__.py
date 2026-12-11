@@ -67,8 +67,20 @@ def info(ipsw: IpswArgument) -> None:
 
 
 @cli.command("extract")
-def extract(ipsw: IpswArgument, output: OutputArgument, pem_db: PemDbOption = None) -> None:
-    """Extract an IPSW into the project filesystem layout."""
+def extract(
+    ipsw: IpswArgument,
+    output: OutputArgument,
+    pem_db: PemDbOption = None,
+    force: Annotated[
+        bool, typer.Option("--force", help="Extract everything again, even what an earlier extraction did.")
+    ] = False,
+) -> None:
+    """
+    Extract an IPSW into the project filesystem layout.
+
+    Extracting again into the same output skips what is done already (OUTPUT/.ipsw-parser.json tells what): the
+    same images, and the kernelcaches and the index when the same code of ipsw-parser made them.
+    """
     parsed_ipsw = IPSW.create_from_path(ipsw)
 
     if not output.exists():
@@ -83,7 +95,7 @@ def extract(ipsw: IpswArgument, output: OutputArgument, pem_db: PemDbOption = No
         TimeElapsedColumn(),
         console=Console(stderr=True),
     ) as progress:
-        parsed_ipsw.build_manifest.build_identities[0].extract(output, pem_db=pem_db, progress=progress)
+        parsed_ipsw.build_manifest.build_identities[0].extract(output, pem_db=pem_db, progress=progress, force=force)
     parsed_ipsw.archive.extractall(
         path=output, members=[f for f in parsed_ipsw.archive.filelist if f.filename.startswith("Firmware")]
     )

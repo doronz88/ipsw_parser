@@ -130,3 +130,41 @@ def test_move_tree_goes_through_the_symlinks_of_the_destination(tmp_path: Path) 
     assert (dst / "Frameworks/WebKit.framework").is_symlink()
     assert (dst / "Cryptex/WebKit.framework/WebKit").read_bytes() == b"webkit"
     assert (dst / "Frameworks/Foundation.framework/Foundation").read_bytes() == b"foundation"
+
+
+def test_an_extraction_again_skips_what_is_done(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list = []
+    manifest: dict = {name: {"Info": {"Path": f"{name}.dmg"}, "Digest": name.encode()} for name in ("OS",)}
+    manifest["KernelCache"] = {"Info": {"Path": "kernelcache.release.iphone17"}, "Digest": b"kernel"}
+    build_manifest = cast("BuildManifest", SimpleNamespace(ipsw=SimpleNamespace(archive=None)))
+    identity = BuildIdentity(build_manifest, {"Manifest": manifest})
+    identity.build_manifest.build_identities = [identity]
+    monkeypatch.setattr(build_identity, "extract_as", lambda archive, member, path: None)
+    monkeypatch.setattr(build_identity, "_extract_dmg", lambda dmg, output, **kwargs: events.append(dmg.name))
+    monkeypatch.setattr(build_identity, "_extract_kernelcache", lambda identity, output: events.append("kernel"))
+    monkeypatch.setattr(build_identity, "_decode_sandbox_profiles", lambda kernel, output, profile_type=None: None)
+    monkeypatch.setattr(build_identity, "find_dsc", lambda directory: [])
+    monkeypatch.setattr(build_identity, "_index_sandbox", lambda output: events.append("index"))
+    monkeypatch.setattr(build_identity, "_code_digest", lambda: "code")
+
+    def extract(**kwargs: object) -> list:
+        events.clear()
+        identity.extract(tmp_path, **kwargs)  # type: ignore[arg-type]
+        return sorted(events)
+
+    assert extract() == ["OS.dmg", "index", "kernel"]
+    assert extract() == []
+    # Other code: the kernelcache and the index are made again, not the image
+    monkeypatch.setattr(build_identity, "_code_digest", lambda: "other code")
+    assert extract() == ["index", "kernel"]
+    # Another image
+    manifest["OS"]["Digest"] = b"another"
+    assert extract() == ["OS.dmg", "index"]
+    assert extract(force=True) == ["OS.dmg", "index", "kernel"]
+    # A stage which did not finish is done again
+    monkeypatch.setattr(build_identity, "_index_sandbox", lambda output: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        identity.extract(tmp_path, force=True)
+    monkeypatch.setattr(build_identity, "_index_sandbox", lambda output: events.append("index"))
+    assert extract() == ["index"]
+    assert "OS" in (tmp_path / build_identity.STATE_NAME).read_text()
