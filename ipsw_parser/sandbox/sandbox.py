@@ -14,6 +14,7 @@ from ipsw_parser.sandbox.kernel import SandboxData, find_sandbox_data
 from ipsw_parser.sandbox.processes import (
     INDEX_NAME,
     find_executables,
+    find_home,
     find_process,
     index_processes,
     read_signature,
@@ -39,11 +40,46 @@ THIRD_PARTY_APP: dict[str, Any] = {
             "is-initproc",
             "is-installer",
             "is-datavault-controller",
+            "is-protoboxed",
+            # Its main executable, not one of its extensions
+            "is-plugin",
         )
     ],
     "extensions": ["com.apple.sandbox.container"],
     "no_entitlement": True,
 }
+# A device as it is sold, with developer mode off: the arguments of Sandbox.check which do not match
+RELEASE_DEVICE = [
+    f"(system-attribute {attribute})"
+    for attribute in (
+        "internal-build",
+        "carrier-build",
+        "vendor-build",
+        "factory-build",
+        "developer-mode",
+        "virtual-device",
+        "security-research-device",
+        "security-research-device-extended-research-mode",
+        "private-cloud-os",
+        "darwin-os",
+        "restore-os",
+        "recovery-os",
+    )
+]
+# A file which has no storage class, no attribute (sip-protected, datavault...) and is not a device: the filters
+# (by the start of their name) which do not match it
+ORDINARY_FILE = ("storage-class", "file-attribute", "device-conforms-to")
+# The filters of which an operation has one value at most: a Mach lookup is of a global name, a local name or an
+# XPC service name
+EXCLUSIVE_FILTERS = (frozenset({"global-name", "local-name", "xpc-service-name"}),)
+
+
+def exclusive(names: Iterable[str]) -> list[str]:
+    """Return the filters which an operation having a value of each of these filters has none of."""
+    names = set(names)
+    return sorted({other for group in EXCLUSIVE_FILTERS if names & group for other in group - names})
+
+
 MACHO_MAGICS = (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf")
 
 
@@ -208,6 +244,14 @@ class Sandbox:
         """
         return find_process(self.processes(), name)
 
+    def home(self, process: str) -> Optional[tuple[str, str]]:
+        """
+        Return the ``${HOME}`` of an executable which a launchd daemon runs, and how it is known: the home of the
+        user its plists name. None if this is not known.
+        """
+        assert self.root is not None
+        return find_home(self.root, self.process(process)["path"])
+
     def query(
         self,
         collection: str = "builtin",
@@ -244,7 +288,7 @@ class Sandbox:
         if no_extension and extensions is not None:
             raise ValueError("a process holding no extension holds none of the extensions which are given")
         tested = {name: [value] if isinstance(value, str) else list(value) for name, value in (values or {}).items()}
-        filters: dict[str, bool] = dict.fromkeys(without, False)
+        filters: dict[str, bool] = dict.fromkeys([*exclusive(tested), *without], False)
         if no_extension:
             filters["extension"] = False
         if no_entitlement:
@@ -285,7 +329,7 @@ class Sandbox:
 
         :param profile: The profile to ask, of ``collection``.
         :param process: Or the executable to ask the profiles of (see :meth:`process`). Its entitlements settle
-            the tests about them.
+            the tests about them, and its ``${HOME}`` is the one :meth:`home` tells, unless ``variables`` gives it.
         :param platform: Ask the platform profile as well: it applies to every process.
         :param decision: Keep only the ways of reaching this decision (allow, deny...).
         :param options: The other arguments of :meth:`query`.
@@ -305,6 +349,9 @@ class Sandbox:
                 options.setdefault("entitlements", entitlements)
                 if identifier:
                     values.setdefault("signing-identifier", identifier)
+            home = self.home(process)
+            if home is not None:
+                options["variables"] = {"HOME": home[0], **(options.get("variables") or {})}
             if entry["profile"] is not None:
                 asked["builtin"] = entry["profile"]
             if entry["protobox"] is not None:
@@ -339,6 +386,7 @@ class Sandbox:
         if of in (values or {}):
             raise ValueError(f"{of} is what is asked about: do not give its value")
         options.setdefault("compact", True)
+        options["without"] = [*options.get("without", ()), *exclusive([of])]
         results = self.check(operation, values, decision="allow", **options)
         for result in results.values():
             result.unsettled = [item for item in result.unsettled if item != f"{of}="]

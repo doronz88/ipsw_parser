@@ -4,7 +4,7 @@ from typing import Any, Optional
 import pytest
 
 from ipsw_parser.sandbox import Graph, GraphNode, GraphProfile, Sandbox, sandbox
-from ipsw_parser.sandbox.query import Condition, Query, contains, disjoint, match_text, read_argument
+from ipsw_parser.sandbox.query import Condition, Query, contains, disjoint, match_text, merge, read_argument
 
 
 class Builder:
@@ -420,3 +420,50 @@ def test_sandbox_is_asked_by_names(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         opened.where("mach-lookup", {"global-name": "com.apple.a"}, profile="daemon", of="global-name")
     with pytest.raises(ValueError, match="no extension"):
         opened.check("mach-lookup", profile="daemon", no_extension=True, extensions=["x"])
+
+
+def test_ways_differing_by_a_test_which_must_match_are_merged() -> None:
+    a, b, c = (Condition("path", (f'(subpath "/{name}")',), True) for name in "abc")
+    not_c = Condition("path", c.arguments, False)
+    merged = merge([[a, c], [b, c], [a, not_c], [c]])
+    assert merged == [[Condition("path", (*a.arguments, *b.arguments), True), c], [a, not_c], [c]]
+    # Tests which must not match are not merged: either way is "not (a and b)", which no single test says
+    assert merge([[not_c, a], [Condition("path", b.arguments, False), a]]) == [
+        [not_c, a],
+        [Condition("path", b.arguments, False), a],
+    ]
+
+
+def test_a_lookup_has_one_kind_of_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    allow, deny = GraphNode(0, decision="allow"), GraphNode(1, decision="deny")
+    lookup = GraphNode(2, "global-name", ['(global-name "com.apple.a")'], 0, 1)
+    local = GraphNode(3, "local-name", ['(local-name "com.apple.b")'], 0, 2)
+    profile = GraphProfile("daemon", None, [], {"default": 1, "mach-lookup": 3})
+    graph = Graph([profile], {0: allow, 1: deny, 2: lookup, 3: local})
+    monkeypatch.setattr(sandbox, "load_graphs", lambda data, names: dict.fromkeys(names, graph))
+    monkeypatch.setattr(sandbox, "find_sandbox_data", lambda kernel: None)
+    kernel = tmp_path / "kernelcache"
+    kernel.write_bytes(b"\xcf\xfa\xed\xfe kernel")
+    opened = Sandbox.open(kernel)
+
+    assert sandbox.exclusive(["global-name"]) == ["local-name", "xpc-service-name"]
+    # A global name is no local name
+    (result,) = opened.check("mach-lookup", {"global-name": "com.apple.a"}, profile="daemon", platform=False).values()
+    assert result.verdict == "allow"
+    (result,) = opened.where("mach-lookup", profile="daemon", platform=False, of="global-name").values()
+    assert [_ways(o) for o in result.outcomes] == [[[('(global-name "com.apple.a")', True)]]]
+
+
+def test_a_compact_answer_leaves_out_the_arguments_another_test_rules_out() -> None:
+    graph = Graph([], {})
+    under = Condition("path", ('(subpath "${HOME}")',), True)
+    either = Condition("path", ('(subpath "/private/var/logs")', '(subpath "${HOME}/Library/Logs")'), True)
+    query = Query(graph, variables={"HOME": "/private/var/mobile"}, compact=True)
+    # /private/var/logs is not under the home: the other argument is the one which matches, and it tells the first
+    assert query._simplify([under, either]) == [Condition("path", ('(subpath "${HOME}/Library/Logs")',), True)]
+    # Nor has it to rule out a value which is not under the home
+    not_either = Condition("path", either.arguments, False)
+    assert query._simplify([under, not_either]) == [
+        under,
+        Condition("path", ('(subpath "${HOME}/Library/Logs")',), False),
+    ]

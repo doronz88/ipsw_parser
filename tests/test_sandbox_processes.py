@@ -12,7 +12,7 @@ from typer.testing import CliRunner
 from ipsw_parser import __main__ as main
 from ipsw_parser.sandbox import Graph, GraphNode, GraphProfile, sandbox
 from ipsw_parser.sandbox.kernel import SandboxData
-from ipsw_parser.sandbox.processes import find_executables, find_process, index_processes, read_signature
+from ipsw_parser.sandbox.processes import find_executables, find_home, find_process, index_processes, read_signature
 from ipsw_parser.sandbox.report import AGENTS_MARKER, write_agents, write_html, write_sqlite
 
 # The executables of an extraction are told by their mode, which Windows does not keep
@@ -263,3 +263,31 @@ def test_an_extraction_gets_its_index_and_notes(tmp_path: Path, monkeypatch: pyt
     # A kernelcache whose profiles are not read has no index, which is not an error
     assert not (tmp_path / "Kernels/kernelcache.old/sandbox").exists()
     assert "Kernels/kernelcache.old/" in (tmp_path / "AGENTS.md").read_text()
+
+
+def test_the_home_of_a_daemon_is_the_one_of_its_user(tmp_path: Path) -> None:
+    (tmp_path / "private/etc").mkdir(parents=True)
+    (tmp_path / "private/etc/passwd").write_text(
+        "root:*:0:0::/var/root:/bin/sh\nmobile:*:501:501::/var/mobile:/bin/sh\n"
+    )
+    daemons = tmp_path / "System/Library/LaunchDaemons"
+    daemons.mkdir(parents=True)
+    (tmp_path / "System/Library/xpc").mkdir()
+    jobs = {
+        "/System/Library/LaunchDaemons/a.plist": {"ProgramArguments": ["/usr/libexec/a"], "UserName": "mobile"},
+        "/System/Library/LaunchDaemons/b.plist": {"Program": "/usr/libexec/b"},
+        "/System/Library/LaunchDaemons/c.plist": {"Program": "/usr/libexec/c", "UserName": {"#Then": "x"}},
+    }
+    (tmp_path / "System/Library/xpc/launchd.plist").write_bytes(plistlib.dumps({"LaunchDaemons": jobs}))
+    (daemons / "d.plist").write_bytes(plistlib.dumps({"Program": "/usr/libexec/d", "UserName": "root"}))
+
+    assert find_home(tmp_path, "usr/libexec/a") == (
+        "/private/var/mobile",
+        "the home of mobile, the UserName of a.plist",
+    )
+    assert find_home(tmp_path, "private/preboot/Cryptexes/OS/usr/libexec/d") == (
+        "/private/var/root",
+        "the home of root, the UserName of d.plist",
+    )
+    # No user, a user which depends on a feature flag, no daemon: not known
+    assert [find_home(tmp_path, f"usr/libexec/{name}") for name in "bce"] == [None, None, None]

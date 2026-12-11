@@ -251,6 +251,30 @@ def _any(results: Iterable[Optional[bool]]) -> Optional[bool]:
     return True if True in results else None if None in results else False
 
 
+def merge(ways: list[list[Condition]]) -> list[list[Condition]]:
+    """
+    Merge the ways which differ by a single test, which must match in both: the merged one matches either argument.
+    Two rules allowing two paths under the same other tests are a single way, for instance.
+    """
+    merged: list[list[Condition]] = []
+    for way in ways:
+        for i, other in enumerate(merged):
+            if len(other) != len(way):
+                continue
+            differing = [j for j, (a, b) in enumerate(zip(other, way)) if a != b]
+            if len(differing) != 1:
+                continue
+            j = differing[0]
+            a, b = other[j], way[j]
+            if a.filter == b.filter and a.matches and b.matches:
+                arguments = (*a.arguments, *(x for x in b.arguments if x not in a.arguments))
+                merged[i] = [*other[:j], Condition(a.filter, arguments, True), *other[j + 1 :]]
+                break
+        else:
+            merged.append(list(way))
+    return merged
+
+
 Alternative = tuple[Condition, ...]
 # The ways of reaching each decision, by (the profile it belongs to, the index of its node)
 Reached = dict[tuple[str, int], list[Alternative]]
@@ -491,12 +515,16 @@ class Query:
             outcomes[key].conditions += [
                 list(way) for way in dict.fromkeys(map(tuple, ways)) if list(way) not in outcomes[key].conditions
             ]
+        if self.compact:
+            for outcome in outcomes.values():
+                outcome.conditions = merge(outcome.conditions)
         return list(outcomes.values())
 
     def _simplify(self, way: list[Condition]) -> list[Condition]:
         """
-        Leave out the tests which must not match, when one which must match rules out that they do, and those which
-        must match, when another which must match tells they do.
+        Leave out the arguments of a test which must match that another test which must match rules out, the tests
+        which must not match, when one which must match rules out that they do, and those which must match, when
+        another which must match tells they do.
         """
 
         def related(first: Condition, second: Condition, relation: Any) -> bool:
@@ -508,6 +536,21 @@ class Query:
         def disjoint_conditions(first: Condition, second: Condition) -> bool:
             return all(disjoint(first.filter, a, b, self.variables) for a in first.arguments for b in second.arguments)
 
+        def narrowed(condition: Condition) -> Optional[Condition]:
+            # An argument no value of another test which must match can match: it is not the one which matches,
+            # nor one which has to be ruled out
+            others = [o for o in way if o.matches and o is not condition and o.filter == condition.filter]
+            arguments = tuple(
+                a
+                for a in condition.arguments
+                if not any(all(disjoint(o.filter, a, b, self.variables) for b in o.arguments) for o in others)
+            )
+            if not arguments:
+                # A test which must match always keeps one: the way would be impossible, which is not told here
+                return None if not condition.matches else condition
+            return Condition(condition.filter, arguments, condition.matches)
+
+        way = [c for c in map(narrowed, way) if c is not None]
         kept = list(way)
         for condition in way:
             others = [other for other in kept if other.matches and other is not condition]
