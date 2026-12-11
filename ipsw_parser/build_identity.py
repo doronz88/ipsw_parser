@@ -1,10 +1,12 @@
 import base64
 import errno
+import hashlib
 import json
 import logging
 import os
 import shutil
 import struct
+import threading
 from collections import UserDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -29,7 +31,17 @@ from ipsw_parser.sandbox.report import WEBUI_NAME, load_graphs, write_agents, wr
 if TYPE_CHECKING:
     from ipsw_parser.build_manifest import BuildManifest
 
+try:
+    from ipsw_parser._version import __version__
+except ImportError:  # a checkout which was not installed
+    __version__ = "unknown"
+
 logger = logging.getLogger(__name__)
+
+# What an extraction did, at the root of its output, for the next extraction into it to skip what is done
+STATE_NAME = ".ipsw-parser.json"
+# Bumped when extracting an image writes something else, for the images extracted before to be extracted again
+IMAGE_FORMAT = 1
 
 AEA_MAGIC = b"AEA1"
 CPU_TYPE_ARM64 = 0x0100000C
@@ -102,6 +114,51 @@ def aea_key(aea: Path, pem_db: Optional[str] = None) -> str:
         enc=base64.b64decode(response["enc-request"]),
     )
     return base64.b64encode(cipher.unseal(base64.b64decode(response["wrapped-key"]))).decode()
+
+
+def _code_digest() -> str:
+    """Return the digest of the code of this package, which a kernelcache and the index are made with."""
+    digest = hashlib.sha256()
+    package = Path(__file__).parent
+    for path in sorted(package.rglob("*")):
+        if path.suffix in (".py", ".html") and path.is_file():
+            digest.update(str(path.relative_to(package)).encode() + b"\0" + path.read_bytes())
+    return digest.hexdigest()
+
+
+class _State:
+    """
+    The stages an extraction into an output did (an image, a kernelcache, the index), each with what it was made
+    from: the next extraction skips those it would make from the same.
+    """
+
+    def __init__(self, output: Path, force: bool = False) -> None:
+        self.path = output / STATE_NAME
+        self._lock = threading.Lock()
+        self.stages: dict[str, dict[str, str]] = {}
+        if not force:
+            with suppress(OSError, ValueError, KeyError, TypeError):
+                self.stages = dict(json.loads(self.path.read_text())["stages"])
+
+    def done(self, stage: str, key: str) -> bool:
+        return self.stages.get(stage, {}).get("key") == key
+
+    def _set(self, stage: str, key: Optional[str]) -> None:
+        with self._lock:
+            if key is None:
+                self.stages.pop(stage, None)
+            else:
+                self.stages[stage] = {"key": key, "version": __version__}
+            temporary = self.path.with_name(self.path.name + ".tmp")
+            temporary.write_text(json.dumps({"stages": self.stages}, indent=1, sort_keys=True) + "\n")
+            temporary.replace(self.path)
+
+    def start(self, stage: str) -> None:
+        # A stage which does not finish is not done, whatever an earlier extraction did
+        self._set(stage, None)
+
+    def finish(self, stage: str, key: str) -> None:
+        self._set(stage, key)
 
 
 def _start(progress: Progress, name: str, phase: str) -> TaskID:
@@ -434,19 +491,44 @@ class BuildIdentity(UserDict[str, Any]):
         with ThreadPoolExecutor() as executor:
             list(executor.map(decode, kernel_identities(self)))
 
-    def extract(self, output: Path, pem_db: Optional[str] = None, progress: Optional[Progress] = None) -> None:
+    def component_digest(self, name: str) -> str:
+        """Return the digest the manifest gives a component, in hex, or its path when it gives none."""
+        digest = self.manifest[name].get("Digest")
+        return digest.hex() if isinstance(digest, bytes) else self.get_component_path(name)
+
+    def extract(
+        self, output: Path, pem_db: Optional[str] = None, progress: Optional[Progress] = None, force: bool = False
+    ) -> None:
         """
         Extract the build identity contents into a filesystem layout.
 
         ``progress`` gets a task for each part of the extraction, whose ``phase`` field names its current step.
+
+        What an earlier extraction into ``output`` made from the same components is skipped, unless ``force``: an
+        image when it is the same image (and :data:`IMAGE_FORMAT` did not change), a kernelcache and the index
+        when they are also made by the same code. ``output/.ipsw-parser.json`` tells what was done, and by which
+        version.
         """
         logger.info(f"extracting into: {output}")
         progress = progress or Progress(disable=True)
 
         build_identity = self.build_manifest.build_identities[0]
         archive = self.build_manifest.ipsw.archive
+        output.mkdir(parents=True, exist_ok=True)
+        state = _State(output, force)
+        code = _code_digest()
+
+        def skip(stage: str, key: str, name: str) -> bool:
+            if not state.done(stage, key):
+                state.start(stage)
+                return False
+            logger.info(f"{name} was extracted already, by ipsw-parser {state.stages[stage]['version']}")
+            _done(progress, _start(progress, name, "extracted already"))
+            return True
 
         def extract_image(name: str, image_output: Path, dsc_directory: Optional[str]) -> None:
+            if skip(f"image:{name}", images_keys[name], name):
+                return
             image_output.mkdir(parents=True, exist_ok=True)
             logger.info(f"extracting {name} into: {image_output}")
             task = _start(progress, name, "unpacking")
@@ -465,6 +547,8 @@ class BuildIdentity(UserDict[str, Any]):
 
         def extract_kernel(kernel_identity: "BuildIdentity") -> None:
             name = Path(kernel_identity.get_component_path("KernelCache")).name
+            if skip(f"kernel:{name}", kernel_keys[name], name):
+                return
             task = _start(progress, name, "decoding sandbox profiles")
             # Kernelcaches have sandbox profiles of the same names, so each one keeps its own next to it
             kernel_output = _extract_kernelcache(kernel_identity, output / "Kernels" / name)
@@ -478,6 +562,7 @@ class BuildIdentity(UserDict[str, Any]):
                 _decode_sandbox_profiles(kernel_output, sandbox_profiles / "protobox", profile_type="protobox")
             except (ProcessExecutionError, ValueError, OSError) as e:
                 logger.error("Failed to extract sandbox profiles: %s", e)
+            state.finish(f"kernel:{name}", kernel_keys[name])
             _done(progress, task)
 
         # On the volume of the output, for its files to be moved rather than copied
@@ -490,6 +575,11 @@ class BuildIdentity(UserDict[str, Any]):
         for cryptex, name, dsc_directory in (("App", "Cryptex1,AppOS", None), ("OS", "Cryptex1,SystemOS", cryptex_dsc)):
             if build_identity.has_component(name):
                 images[name] = (output / "private/preboot/Cryptexes" / cryptex, dsc_directory)
+        images_keys = {name: f"{build_identity.component_digest(name)}:{IMAGE_FORMAT}" for name in images}
+        kernel_keys = {
+            Path(identity.get_component_path("KernelCache")).name: f"{identity.component_digest('KernelCache')}:{code}"
+            for identity in kernel_identities(self)
+        }
 
         # The images and the kernelcaches don't depend on each other, and each of them is mostly
         # waiting for an external tool
@@ -500,6 +590,14 @@ class BuildIdentity(UserDict[str, Any]):
                 job.result()
         if split_output.exists():
             _move_tree(split_output, output)
-        task = _start(progress, "sandbox profiles", "indexing executables")
-        _index_sandbox(output)
-        _done(progress, task)
+        # An image is done once its shared cache is moved into the output
+        for name in images:
+            if not state.done(f"image:{name}", images_keys[name]):
+                state.finish(f"image:{name}", images_keys[name])
+        # The index is made of the executables of the images, and the profiles of the kernelcaches
+        index_key = hashlib.sha256(json.dumps([code, images_keys, kernel_keys], sort_keys=True).encode()).hexdigest()
+        if not skip("index", index_key, "sandbox profiles"):
+            task = _start(progress, "sandbox profiles", "indexing executables")
+            _index_sandbox(output)
+            state.finish("index", index_key)
+            _done(progress, task)

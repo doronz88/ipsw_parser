@@ -44,6 +44,32 @@ per kernelcache names its current step (unpacking, decrypting, mounting, copying
 How each part is read is described in the Internals: [disk images](../internals/images.md),
 [the kernelcache](../internals/kernelcache.md), [the dyld shared cache](../internals/dyld-shared-cache.md).
 
+### Extracting again
+
+Extracting into an output that an earlier extraction wrote skips what that extraction already did.
+`OUTPUT/.ipsw-parser.json` records each stage that finished (each image, each kernelcache, and the index of
+sandbox profiles), what it was made from, and the version of ipsw-parser that made it:
+
+| Stage | Done again when |
+| --- | --- |
+| An image (`OS`, `Cryptex1,SystemOS`, `Cryptex1,AppOS`), its shared cache split | Its digest in the build manifest changes (another IPSW), or the way images are extracted changes (`IMAGE_FORMAT` in `build_identity.py`) |
+| A kernelcache, its sandbox profiles decompiled | Its digest changes, or the code of ipsw-parser changes |
+| `processes.json`, `sandbox-webui.htm`, `AGENTS.md` | An image or a kernelcache is done again, or the code of ipsw-parser changes |
+
+The images are what takes time (decrypting, mounting, copying, splitting), and their extraction rarely
+changes. The sandbox decompiler changes more often, and a kernelcache takes seconds to redo, so a new
+version of ipsw-parser redoes kernelcaches and the index without extracting the images again. A stage that
+did not finish is not recorded, and is done the next time. `--force` does everything again.
+
+```shell
+ipsw-parser extract iPhone.ipsw extracted/            # the first time: everything
+ipsw-parser extract iPhone.ipsw extracted/            # again: what changed only
+ipsw-parser extract iPhone.ipsw extracted/ --force    # everything again
+```
+
+The files of a stage are written over, not removed first: a file that an older version wrote and the new
+one does not write stays.
+
 ### Encrypted images and `--pem-db`
 
 An image which is an Apple Encrypted Archive (`.dmg.aea`) is decrypted with a key which is itself wrapped for
