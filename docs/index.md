@@ -29,9 +29,9 @@ ipsw-parser sb check extracted/ mach-lookup global-name=com.apple.tccd --profile
 | --- | --- |
 | Install it, and know what each feature requires | [Installation](installation.md) |
 | Extract an IPSW, a kernelcache or sandbox profiles | [Extracting an IPSW](guides/extract.md) |
-| Ask what a process may do | [Sandbox profiles](guides/sandbox.md) |
+| Ask what a process may do | [Sandbox profiles](guides/sandbox.md), then [Common questions](guides/sandbox-recipes.md) |
 | Use it from Python | [Python API](guides/python-api.md) |
 | Look up a command or an option | [CLI Reference](cli.md) |
 | Let a coding agent work in an extraction | [AGENTS.md and the skill](guides/agents.md) |
-| Understand the formats | Internals, starting with [the IPSW](internals/ipsw.md) |
+| Understand how an IPSW becomes an answer | [From an IPSW to an answer](internals/pipeline.md), then each Internals page |
 | Support a new iOS release | [Maintaining the sandbox tables](guides/maintaining-tables.md) |

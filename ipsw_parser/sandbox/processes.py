@@ -1,9 +1,11 @@
 """Tell which sandbox profile each executable of an extracted filesystem runs under."""
 
+import contextlib
 import json
 import logging
 import os
 import plistlib
+import re
 import struct
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -88,6 +90,54 @@ def read_signature(path: "os.PathLike[str]") -> Optional[Signature]:
         # Not an executable which can be read: a truncated one, or a malformed signature
         return None
     return identifier, entitlements
+
+
+def find_home(root: Path, path: str) -> Optional[tuple[str, str]]:
+    """
+    Return the home directory of the user a launchd daemon of an extraction runs as, and the plist naming this user.
+
+    None if no plist runs the executable at ``path`` (relative to ``root``), or they do not name a single user.
+    """
+    # An executable of a cryptex runs at its path in the cryptex
+    program = "/" + re.sub(r"^private/preboot/Cryptexes/[^/]+/", "", path)
+    # The jobs, by their plist: launchd reads those of the system from a single plist
+    jobs: dict[str, Any] = {}
+    for plist in [
+        root / "System/Library/xpc/launchd.plist",
+        *root.glob("private/preboot/Cryptexes/*/System/Library/xpc/launchd.plist"),
+    ]:
+        with contextlib.suppress(OSError, ValueError, plistlib.InvalidFileException, AttributeError):
+            jobs.update(plistlib.loads(plist.read_bytes()).get("LaunchDaemons", {}))
+    for plist in [
+        *root.glob("System/Library/LaunchDaemons/*.plist"),
+        *root.glob("private/preboot/Cryptexes/*/System/Library/LaunchDaemons/*.plist"),
+    ]:
+        with contextlib.suppress(OSError, ValueError, plistlib.InvalidFileException):
+            jobs.setdefault("/" + str(plist.relative_to(root)), plistlib.loads(plist.read_bytes()))
+    users: dict[str, str] = {}
+    for name, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        job = cast(dict[str, Any], job)
+        arguments: Any = job.get("ProgramArguments") or [None]
+        if job.get("Program", arguments[0]) == program:
+            user = job.get("UserName")
+            # No user, or one which depends on a feature flag (a dictionary), is not known
+            users[Path(name).name] = user if isinstance(user, str) else ""
+    if len(set(users.values())) != 1 or "" in users.values():
+        return None
+    user = next(iter(users.values()))
+    try:
+        lines = (root / "private/etc/passwd").read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        fields = line.split(":")
+        if len(fields) >= 6 and fields[0] == user:
+            # The kernel sees the path /var links to
+            home = "/private" + fields[5] if (fields[5] + "/").startswith("/var/") else fields[5]
+            return home, f"the home of {user}, the UserName of {', '.join(users)}"
+    return None
 
 
 def find_executables(root: Path) -> dict[str, Signature]:

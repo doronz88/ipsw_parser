@@ -14,6 +14,7 @@ from ipsw_parser.sandbox.kernel import SandboxData, find_sandbox_data
 from ipsw_parser.sandbox.processes import (
     INDEX_NAME,
     find_executables,
+    find_home,
     find_process,
     index_processes,
     read_signature,
@@ -23,6 +24,62 @@ from ipsw_parser.sandbox.query import LIMIT, Query, Result
 from ipsw_parser.sandbox.report import COLLECTIONS, load_graphs, write_html, write_sqlite
 
 Values = Mapping[str, Union[str, Iterable[str]]]
+# What is known of an app the App Store installs, as the arguments of Sandbox.check: the platform profile gives it the
+# container profile, and the container extension to its own container
+THIRD_PARTY_APP: dict[str, Any] = {
+    "profile": "container",
+    # A signing identifier no rule names
+    "values": {"signing-identifier": ["com.example.app"]},
+    "variables": dict.fromkeys(("HOME", "FRONT_USER_HOME", "ANY_USER_HOME"), "/private/var/mobile"),
+    "assume": ["(process-attribute is-sandboxed)"],
+    "assume_not": [
+        f"(process-attribute {attribute})"
+        for attribute in (
+            "is-apple-signed-executable",
+            "is-platform-binary",
+            "is-initproc",
+            "is-installer",
+            "is-datavault-controller",
+            "is-protoboxed",
+            # Its main executable, not one of its extensions
+            "is-plugin",
+        )
+    ],
+    "extensions": ["com.apple.sandbox.container"],
+    "no_entitlement": True,
+}
+# A device as it is sold, with developer mode off: the arguments of Sandbox.check which do not match
+RELEASE_DEVICE = [
+    f"(system-attribute {attribute})"
+    for attribute in (
+        "internal-build",
+        "carrier-build",
+        "vendor-build",
+        "factory-build",
+        "developer-mode",
+        "virtual-device",
+        "security-research-device",
+        "security-research-device-extended-research-mode",
+        "private-cloud-os",
+        "darwin-os",
+        "restore-os",
+        "recovery-os",
+    )
+]
+# A file which has no storage class, no attribute (sip-protected, datavault...) and is not a device: the filters
+# (by the start of their name) which do not match it
+ORDINARY_FILE = ("storage-class", "file-attribute", "device-conforms-to")
+# The filters of which an operation has one value at most: a Mach lookup is of a global name, a local name or an
+# XPC service name
+EXCLUSIVE_FILTERS = (frozenset({"global-name", "local-name", "xpc-service-name"}),)
+
+
+def exclusive(names: Iterable[str]) -> list[str]:
+    """Return the filters which an operation having a value of each of these filters has none of."""
+    names = set(names)
+    return sorted({other for group in EXCLUSIVE_FILTERS if names & group for other in group - names})
+
+
 MACHO_MAGICS = (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf")
 
 
@@ -187,6 +244,14 @@ class Sandbox:
         """
         return find_process(self.processes(), name)
 
+    def home(self, process: str) -> Optional[tuple[str, str]]:
+        """
+        Return the ``${HOME}`` of an executable which a launchd daemon runs, and how it is known: the home of the
+        user its plists name. None if this is not known.
+        """
+        assert self.root is not None
+        return find_home(self.root, self.process(process)["path"])
+
     def query(
         self,
         collection: str = "builtin",
@@ -200,6 +265,8 @@ class Sandbox:
         no_entitlement: bool = False,
         entitlements: Optional[Mapping[str, Any]] = None,
         limit: int = LIMIT,
+        extensions: Optional[Iterable[str]] = None,
+        compact: bool = False,
     ) -> Query:
         """
         Return what is known about an operation, to ask the profiles of a collection about it.
@@ -214,15 +281,30 @@ class Sandbox:
         :param no_entitlement: The process has none of the entitlements which are tested.
         :param entitlements: The entitlements of the process, if they are known.
         :param limit: How many ways of reaching its decisions an answer holds.
+        :param extensions: The classes of the sandbox extensions the process holds: it holds no other.
+        :param compact: Leave out of a way of reaching a decision the tests which must not match, when another test
+            of it rules out that they do.
         """
+        if no_extension and extensions is not None:
+            raise ValueError("a process holding no extension holds none of the extensions which are given")
         tested = {name: [value] if isinstance(value, str) else list(value) for name, value in (values or {}).items()}
-        filters: dict[str, bool] = dict.fromkeys(without, False)
+        filters: dict[str, bool] = dict.fromkeys([*exclusive(tested), *without], False)
         if no_extension:
             filters["extension"] = False
         if no_entitlement:
             filters.update({"%entitlement": False, "require-ancestor-with-entitlement": False})
         assumptions = {**dict.fromkeys(assume, True), **dict.fromkeys(assume_not, False)}
-        return Query(self.graph(collection), tested, assumptions, filters, dict(variables or {}), entitlements, limit)
+        return Query(
+            self.graph(collection),
+            tested,
+            assumptions,
+            filters,
+            dict(variables or {}),
+            entitlements,
+            limit,
+            extensions,
+            compact,
+        )
 
     def _operation(self, graph: Graph, operation: str) -> str:
         return _pick(graph.profiles[0].operations, operation, "operation")
@@ -236,6 +318,7 @@ class Sandbox:
         process: Optional[str] = None,
         collection: str = "builtin",
         platform: bool = True,
+        decision: Optional[str] = None,
         **options: Any,
     ) -> dict[str, Result]:
         """
@@ -246,8 +329,9 @@ class Sandbox:
 
         :param profile: The profile to ask, of ``collection``.
         :param process: Or the executable to ask the profiles of (see :meth:`process`). Its entitlements settle
-            the tests about them.
+            the tests about them, and its ``${HOME}`` is the one :meth:`home` tells, unless ``variables`` gives it.
         :param platform: Ask the platform profile as well: it applies to every process.
+        :param decision: Keep only the ways of reaching this decision (allow, deny...).
         :param options: The other arguments of :meth:`query`.
         :returns: The answer of each profile which was asked, by its collection.
         :raises LookupError: if there is no such profile, process or operation.
@@ -265,6 +349,9 @@ class Sandbox:
                 options.setdefault("entitlements", entitlements)
                 if identifier:
                     values.setdefault("signing-identifier", identifier)
+            home = self.home(process)
+            if home is not None:
+                options["variables"] = {"HOME": home[0], **(options.get("variables") or {})}
             if entry["profile"] is not None:
                 asked["builtin"] = entry["profile"]
             if entry["protobox"] is not None:
@@ -279,8 +366,30 @@ class Sandbox:
             query = self.query(asked_collection, values, **options)
             names = [p.name for p in query.graph.profiles]
             results[asked_collection] = query.check(
-                _pick(names, name, f"{asked_collection} profile"), self._operation(query.graph, operation)
+                _pick(names, name, f"{asked_collection} profile"), self._operation(query.graph, operation), decision
             )
+        return results
+
+    def where(
+        self, operation: str, values: Optional[Values] = None, *, of: str = "path", **options: Any
+    ) -> dict[str, Result]:
+        """
+        Tell for which values of a filter (the path, by default) a profile allows an operation.
+
+        Each way of being allowed is a set of patterns the value matches, or must not match. The tests about anything
+        else are part of a way as well: what the query leaves unsettled.
+
+        :param of: The filter whose values are asked about. ``values`` does not give it.
+        :param options: The other arguments of :meth:`check`.
+        :returns: The answer of each profile which was asked, by its collection, holding only its ways of allowing.
+        """
+        if of in (values or {}):
+            raise ValueError(f"{of} is what is asked about: do not give its value")
+        options.setdefault("compact", True)
+        options["without"] = [*options.get("without", ()), *exclusive([of])]
+        results = self.check(operation, values, decision="allow", **options)
+        for result in results.values():
+            result.unsettled = [item for item in result.unsettled if item != f"{of}="]
         return results
 
     def who_can(

@@ -177,15 +177,29 @@ and agents reading it.
 
 Do not read the `.sb` files to answer this: some are megabytes long, and an answer depends on the parent
 profile, on the flags the profile enables and on rules the compiler adds. Ask the compiled profiles instead.
-The commands take this directory, an `.ipsw` or a kernelcache; `--json` is for tools.
+The commands take this directory, an `.ipsw` or a kernelcache; `--json` is for tools. An answer takes a second
+or a few; a `where` about every Mach service of an app, about ten.
+
+Start from the question:
 
 ```shell
-# What a profile, or the profile of a process, decides
-ipsw-parser sb check . --profile backboardd mach-lookup global-name=com.apple.tccd{choose}
-ipsw-parser sb check . --process backboardd file-write-data path=/private/var/tmp/x vnode-type=REGULAR-FILE{choose}
-# Which profiles allow it; --no-extension and --no-entitlement leave out what needs one
-ipsw-parser sb who-can . mach-lookup global-name=com.apple.tccd --no-extension{choose}
-# The names to ask with
+# Which profile does a process run under? (also the last line of any `sb check --process`)
+jq '.processes[] | select(.name == "locationd")' Kernels/*/sandbox/processes.json
+# May a process look up a Mach service? (an executable of this tree, by name, path or signing identifier)
+ipsw-parser sb check . --process backboardd --release mach-lookup global-name=com.apple.tccd{choose}
+# Which Mach services may it look up?
+ipsw-parser sb where . --process backboardd --release mach-lookup --of global-name{choose}
+# May it write a file? Several at once: one verdict line each
+ipsw-parser sb check . --process backboardd --release --ordinary-file file-write-create vnode-type=REGULAR-FILE \
+    --each path=/private/var/mobile/Library/x --each path=/private/var/tmp/x{choose}
+# Where may it write?
+ipsw-parser sb where . --process backboardd --release --ordinary-file file-write-create vnode-type=REGULAR-FILE{choose}
+# The same questions about an app the App Store installs (it is not in the IPSW)
+ipsw-parser sb where . --as-third-party-app --release --ordinary-file file-write-create vnode-type=REGULAR-FILE{choose}
+ipsw-parser sb check . --as-third-party-app --release iokit-open-user-client iokit-registry-entry-class=IOSurfaceRootUserClient{choose}
+# Which profiles allow it? --no-extension and --no-entitlement leave out what needs one
+ipsw-parser sb who-can . --release mach-lookup global-name=com.apple.tccd --no-extension{choose}
+# The names to ask with: profiles, operations
 ipsw-parser sb list .{choose}
 ipsw-parser sb ops .{choose}
 # One profile as SBPL, a page to browse the decision graphs, a SQLite database of them
@@ -194,24 +208,45 @@ ipsw-parser sb graph . graph.html{choose}
 ipsw-parser sb export . sandbox.sqlite{choose}
 ```
 
-`FILTER=VALUE` gives the value a filter tests: `path`, `global-name`, `local-name`, `xpc-service-name`,
-`iokit-registry-entry-class`, `sysctl-name`, `preference-domain`, `notification-name`, `syscall-number`,
-`vnode-type`... (`sb check --help` lists them). `--var HOME=/private/var/mobile` gives the `${{HOME}}` of the
-patterns. `--assume '(system-attribute internal-build)'` and `--assume-not ...` settle one argument.
+What to give:
+
+- `FILTER=VALUE`: the value a filter tests. `path`, `global-name`, `local-name`, `xpc-service-name`,
+  `iokit-registry-entry-class`, `sysctl-name`, `preference-domain`, `notification-name`, `syscall-number`,
+  `vnode-type`... (`sb check --help` lists them). Repeat a filter for the other names of the same thing: the
+  superclasses of an IOKit class.
+- A path is the one the kernel sees: `/private/var/...`, not `/var/...`. Give `vnode-type` with every file
+  operation (`REGULAR-FILE`, `DIRECTORY`...): profiles test it.
+- `--release`: a device as it is sold (no internal/carrier/vendor/factory build, no virtual or research device,
+  developer mode off). Use it unless the question is about such a device.
+- `--ordinary-file`: for a file operation, the file has no storage class, no `sip-protected`/`datavault`
+  attribute and is not a device. Without it, the platform profile's answer depends on about 60 tests.
+- `--process NAME` reads the entitlements and signing identifier of the executable, and gives `${{HOME}}` the
+  home of the user its launchd plist names (the answer says so). `--as-third-party-app` stands for an App
+  Store app: the `container` profile, no entitlements, its own container extension only.
+- `--var NAME=VALUE` gives a `${{NAME}}` of the patterns. These are not environment variables of the process.
+  On an iPhone, `FRONT_USER_HOME` and `ANY_USER_HOME` are `/private/var/mobile`, and so is the `HOME` of an
+  app (not its container).
+- `--assume '(...)'` / `--assume-not '(...)'` settle one argument. `--extension CLASS` says the process holds
+  this extension and no other; `--no-extension` that it holds none.
 
 ## Reading an answer
 
 - The verdict is `allow`, `deny`, or `conditional`: the answer then lists each decision which can be reached
-  and the tests it depends on. Those tests cannot be known from the files (the extensions a process holds,
-  the state of the device...). They are not guessed: do not guess them either, report them.
-- With `--process`, the entitlements and the signing identifier of the executable are read, which settles the
-  tests about them.
+  and the tests it depends on (`not` before one which must not match), and its `unsettled` line names what
+  would settle them: `FILTER=` (give a value), `${{NAME}}` (`--var`), or an argument (`--assume`,
+  `--extension`). Settle only what you know. The rest cannot be known from the files (the extensions a process
+  is given at run time, profile flags, the state of the device): do not guess it, report it.
+- `where` lists the ways of being allowed: the patterns the value has to match (`or` between the arguments of
+  one test, `and` between tests), then those it must not (`except`).
 - `delegate` means the profile leaves the decision to its parent profile (`baseline` for most). `check`
   follows it; the `.sb` files and the graph do not.
 - `;; implicit:` comment lines in a `.sb` file are decisions the compiler takes when a profile has no rule for
   an operation. They are in the compiled profile, hence in the answers.
-- The platform profile applies to every process, next to its own profile. `check` reports both; how the
-  kernel combines them is not something these files tell.
+- The platform profile applies to every process, next to its own profile (and its protobox profile, when it
+  has one). Each answer is given; how the kernel combines them is not something these files tell. Call
+  something allowed only when every answer is `allow`.
+- `${{ENTITLEMENT:...}}` in a pattern names an entitlement; what the kernel does when the process lacks it is
+  not known, so such patterns stay unsettled.
 - `processes.json` says how each profile is known: `entitlement` (the code signature names it),
   `platform-rule` (the default the platform profile gives), `none` (no profile found: the spawner may give
   one). `protobox` is a match by name only.

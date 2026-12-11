@@ -95,27 +95,35 @@ reached, with the tests it depends on:
 
 ```console
 $ ipsw-parser sb check extracted/ mach-lookup global-name=com.apple.no.such --profile backboardd \
-    --no-extension --without local-name --without xpc-service-name --no-platform
+    --no-extension --no-platform
 builtin profile backboardd, mach-lookup: conditional
   allow  [decided by baseline]
     - (profile-flag "autobox-client-telemetry")
   deny  [decided by baseline]
     - not (profile-flag "autobox-client-telemetry")
+  unsettled (FILTER=VALUE, --var, --assume, --extension): (profile-flag "autobox-client-telemetry")
 ```
 
 Here `backboardd` has no rule for that name and delegates to `baseline`, which allows it only under a profile
 flag. What the files cannot tell (the extensions a process holds, the state of the device) is reported as a
-condition, never guessed. These options settle more of it:
+condition, never guessed. The `unsettled` line names what the answer depends on: a value not given
+(`vnode-type=`), a variable (`${HOME}`), or an argument to `--assume`. These options settle more of it:
 
 | Option | Meaning |
 | --- | --- |
 | `FILTER=VALUE` | The value a filter tests: `path`, `global-name`, `local-name`, `xpc-service-name`, `iokit-registry-entry-class`, `sysctl-name`, `preference-domain`, `syscall-number`... (`sb check --help` lists them). Repeat a filter for the other names of the same thing |
 | `--var NAME=VALUE` | The value of a `${NAME}` of the patterns, such as `HOME` |
 | `--assume ARGUMENT`, `--assume-not ARGUMENT` | An argument which matches, or does not: `'(system-attribute internal-build)'` |
-| `--without FILTER` | The operation has no such thing: a lookup of a global name has no `local-name` |
+| `--without FILTER` | The operation has no such thing. A lookup has one of `global-name`, `local-name` and `xpc-service-name`: giving one (or asking `where --of` one) leaves the other two out by itself |
 | `--no-extension` | The process holds no sandbox extension |
+| `--extension CLASS` | The process holds an extension of this class, and of no other class. Repeat it for each one |
 | `--no-entitlement` | The process has none of the entitlements which are tested |
+| `--as-third-party-app` | An app the App Store installs: see [below](#a-third-party-app) |
+| `--release` | A device as it is sold: not an internal, carrier, vendor or factory build, not a virtual or security research device, not another OS (restore, recovery, darwin, private cloud), developer mode off. An `--assume` wins |
+| `--ordinary-file` | The file has no storage class, no attribute (`sip-protected`, `datavault`...) and is not a device: `--without storage-class --without file-attribute --without device-conforms-to` |
 | `--no-platform` | Do not ask the platform profile as well. It applies to every process, next to its own profile, so `check` reports both by default |
+| `--compact` | Leave out of each way what its other tests settle: `not (literal "/dev/null")` next to `(subpath "${HOME}/Library")`, or the arguments of a test no value of another test can match. Ways which differ by one test are merged into one, its arguments joined by `or` |
+| `--each FILTER=VALUE` | Ask once for each value, and print a verdict for each |
 | `--limit N` | How many ways of reaching its decisions an answer holds (64) |
 | `--json` | Print the answer as JSON, for tools |
 
@@ -139,7 +147,14 @@ builtin profile backboardd, mach-lookup: allow
 usr/libexec/backboardd: profile backboardd (entitlement), protobox None
 ```
 
-The last line says how the profile is known. It comes from `Kernels/<name>/sandbox/processes.json`, which
+The line after the answers says how the profile is known. When the launchd plist of the executable names the
+user it runs as (`UserName`), `${HOME}` is that user's home, from the `passwd` file of the extraction, and a
+last line says so; `--var HOME=...` gives another one. A plist without `UserName` leaves `${HOME}` unsettled.
+That `${HOME}` is the home of the user is read from the profiles: `container` writes
+`${HOME}/Library/SMS` and `${HOME}/Library/Mail`, which are the mobile user's, and never
+`${HOME}/Documents`.
+
+The profile comes from `Kernels/<name>/sandbox/processes.json`, which
 `extract` writes (and which `--process` writes on first use into an extraction which lacks it):
 
 | `certainty` | The profile is |
@@ -150,6 +165,48 @@ The last line says how the profile is known. It comes from `Kernels/<name>/sandb
 
 `protobox` is the protobox profile having the name or the signing identifier of the executable. That the
 kernel picks it this way is a guess.
+
+### A third-party app
+
+`--as-third-party-app` asks as an app the App Store installs: the `container` profile (unless `--profile`), no
+entitlement, neither Apple-signed nor a platform binary, holding the extension `com.apple.sandbox.container`
+only, neither protoboxed nor a plugin (the app itself, not one of its extensions), a signing identifier no rule
+names, and `HOME`, `FRONT_USER_HOME` and `ANY_USER_HOME` being `/private/var/mobile`. What is given otherwise wins. With `--each`, several paths are asked at once:
+
+```console
+$ ipsw-parser sb check extracted/ file-write-create vnode-type=REGULAR-FILE --as-third-party-app --no-platform \
+    --each path=/private/var/mobile/Containers/Data/Application/X/Documents/a --each path=/private/var/tmp/a
+path=/private/var/mobile/Containers/Data/Application/X/Documents/a: builtin container allow
+path=/private/var/tmp/a: builtin container deny
+```
+
+That the container extension of an app covers its own container only is not something the profiles tell.
+
+## Where it is allowed: `sb where`
+
+`where` answers the other question: for which paths a profile allows an operation. It lists each way of being
+allowed as the patterns the path matches, then those it must not match (`except`), leaving out the tests which
+cannot overlap the others. Each argument of a test is printed, where `check` prints `(or N more)`:
+
+```console
+$ ipsw-parser sb where extracted/ file-write-create vnode-type=REGULAR-FILE --as-third-party-app --release \
+    --ordinary-file --no-platform
+builtin profile container, file-write-create: where it is allowed
+  allow  [decided by container]
+    ...
+    - (subpath "${FRONT_USER_HOME}")
+      or (subpath "${HOME}")
+      and (regex #"^/private/var/(mobile|euser[0-9]+|[0-9A-F-]+|Users/[^/]+)/Containers/(Temp/)?Data/[^/]+/[^/]+(/tmp|/Library|/Documents)(/|$)")
+      except (regex #"^/private/var/(mobile|...)/Containers/(Temp/)?Data/[^/]+/[^/]+/Documents/Inbox(/|$)")
+      except (regex #"^/private/var/(mobile|...)/Containers/(Temp/)?Data/[^/]+/[^/]+/Library/Caches/Snapshots(/|$)")
+      ...
+```
+
+The tests about anything but the path are part of the ways too: the `unsettled` line names them, to settle
+them for an answer about the paths only. `--of FILTER` asks about another filter than the path
+(`--of global-name`). It takes the options of `check`, but `--each` and `--compact` (it is always compact).
+
+More questions, each with its command: [Common questions](sandbox-recipes.md).
 
 ## Asking the other way: `sb who-can`
 
@@ -168,7 +225,7 @@ BTServer: allow
 ```
 
 It lists the profiles of a collection which allow the operation (80 here) or may (41), the latter with the
-ways of being allowed. It takes the options of `check`.
+ways of being allowed. It takes the options of `check`, but `--process`, `--as-third-party-app` and `--each`.
 
 ## Browsing: `sb graph`
 

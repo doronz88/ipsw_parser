@@ -76,10 +76,12 @@ plugins:
         Guides:
           - guides/extract.md
           - guides/sandbox.md
+          - guides/sandbox-recipes.md
           - guides/python-api.md
           - guides/agents.md
           - guides/maintaining-tables.md
         Internals:
+          - internals/pipeline.md
           - internals/ipsw.md
           - internals/build-manifest.md
           - internals/images.md
@@ -125,11 +127,13 @@ nav:
   - Guides:
       - Extracting an IPSW: guides/extract.md
       - Sandbox profiles: guides/sandbox.md
+      - Common questions: guides/sandbox-recipes.md
       - Python API: guides/python-api.md
       - AGENTS.md and the skill: guides/agents.md
       - Maintaining the sandbox tables: guides/maintaining-tables.md
   - CLI Reference: cli.md
   - Internals:
+      - From an IPSW to an answer: internals/pipeline.md
       - The IPSW: internals/ipsw.md
       - The build manifest: internals/build-manifest.md
       - Disk images: internals/images.md

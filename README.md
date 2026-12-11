@@ -56,13 +56,17 @@ ipsw-parser sb graph IPSW graph.html     # a self-contained page to browse the d
 ipsw-parser sb export IPSW sandbox.sqlite  # the decision graphs as a SQLite database
 ```
 
-`check` and `who-can` answer what the compiled rules decide, by walking them:
+`check`, `where` and `who-can` answer what the compiled rules decide, by walking them:
 
 ```shell
 # What a profile decides. FILTER=VALUE gives the value a filter tests.
 ipsw-parser sb check EXTRACTED mach-lookup global-name=com.apple.tccd --profile backboardd
 # The same for an executable of an extracted IPSW: its profile is looked up, and its entitlements are read
 ipsw-parser sb check EXTRACTED file-write-data path=/private/var/tmp/x --process backboardd
+# Where an app the App Store installs may create a file: the paths, as patterns
+ipsw-parser sb where EXTRACTED file-write-create vnode-type=REGULAR-FILE --as-third-party-app --release --ordinary-file
+# Which Mach services a daemon may look up
+ipsw-parser sb where EXTRACTED mach-lookup --of global-name --process backboardd --release
 # Which profiles allow it, leaving out what needs a sandbox extension or an entitlement
 ipsw-parser sb who-can EXTRACTED iokit-open-user-client iokit-registry-entry-class=IOSurfaceRootUserClient \
     --no-extension --no-entitlement
@@ -70,9 +74,12 @@ ipsw-parser sb who-can EXTRACTED iokit-open-user-client iokit-registry-entry-cla
 
 The verdict is `allow`, `deny` or `conditional`. A conditional answer lists each decision which can be reached
 with the tests it depends on: what the files cannot tell (the extensions a process holds, the state of the
-device...) is reported, not guessed. `--var HOME=/private/var/mobile`, `--assume '(system-attribute
-internal-build)'`, `--assume-not` and `--without FILTER` settle more of them, and `--json` prints the answer for
-tools. A decision a profile delegates is the one of its parent profile.
+device...) is reported, not guessed, and named on its `unsettled` line. `--var HOME=/private/var/mobile`,
+`--assume '(system-attribute internal-build)'`, `--assume-not`, `--extension CLASS` and `--without FILTER` settle
+more of them. `--release` settles the state of a device as it is sold, `--ordinary-file` the storage class and
+attributes of a file, and `--process` the `${HOME}` of a daemon whose launchd plist names its user. `--json`
+prints the answer for tools. A decision a profile delegates is the one of its parent profile. More questions, each with its command, are
+in [Common questions](https://doronz88.github.io/ipsw_parser/guides/sandbox-recipes/).
 
 `extract` also writes, for each kernelcache, `Kernels/<name>/sandbox/processes.json` (the profile of each
 executable, and how it is known), `Kernels/<name>/sandbox/sandbox-webui.htm` (the page `sb graph` writes, to

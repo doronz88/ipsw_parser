@@ -4,7 +4,7 @@ from typing import Any, Optional
 import pytest
 
 from ipsw_parser.sandbox import Graph, GraphNode, GraphProfile, Sandbox, sandbox
-from ipsw_parser.sandbox.query import Condition, Query, match_text, read_argument
+from ipsw_parser.sandbox.query import Condition, Query, contains, disjoint, match_text, merge, read_argument
 
 
 class Builder:
@@ -271,6 +271,125 @@ def test_who_can() -> None:
     assert who("com.apple.b", filters={"extension": False}) == {"always": "allow"}
 
 
+def test_the_extensions_a_process_holds_decide_the_tests_about_them() -> None:
+    b = Builder()
+    allow, deny = b.decision("allow"), b.decision("deny")
+    held = b.test("extension", ['(extension "com.apple.sandbox.container")'], allow, deny)
+    b.profile("p", {"default": b.test("extension", ['(extension "com.apple.other")'], allow, held)})
+    of_class = b.test("extension-class", ['(extension-class-prefix "com.apple.sandbox.")'], allow, deny)
+    b.profile("classes", {"default": of_class})
+
+    def verdict(profile: str, extensions: list[str]) -> str:
+        return Query(b.graph, extensions=extensions).check(profile, "default").verdict
+
+    assert verdict("p", ["com.apple.sandbox.container"]) == "allow"
+    assert verdict("p", []) == "deny"
+    assert verdict("p", ["com.apple.unrelated"]) == "deny"
+    # Which extension a class is tested on is not known, unless none of them is of the class
+    assert verdict("classes", ["com.apple.sandbox.container"]) == "conditional"
+    assert verdict("classes", ["com.apple.unrelated"]) == "deny"
+
+
+def test_an_answer_tells_what_would_settle_it() -> None:
+    b = Builder()
+    allow, deny = b.decision("allow"), b.decision("deny")
+    extension = b.test("extension", ['(extension "x")'], allow, deny)
+    home = b.test("path", ['(subpath "${HOME}/a")'], extension, deny)
+    b.profile("p", {"file-read-data": b.test("vnode-type", ["(vnode-type REGULAR-FILE)"], home, deny)})
+
+    assert Query(b.graph).check("p", "file-read-data").unsettled == [
+        "vnode-type=",
+        "path=",
+        "${HOME}",
+        '(extension "x")',
+    ]
+    given = Query(b.graph, {"path": ["/h/a/b"], "vnode-type": ["REGULAR-FILE"]}, variables={"HOME": "/h"})
+    assert given.check("p", "file-read-data").unsettled == ['(extension "x")']
+    # Nothing is unsettled once every way leads to the same decision
+    assert Query(b.graph, filters={"extension": False}).check("p", "file-read-data").unsettled == []
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        ('(literal "/dev/null")', '(subpath "/private/var")', True),
+        ('(literal "/private/var/a")', '(subpath "/private/var")', False),
+        ('(subpath "/private/var")', '(subpath "/private/var/mobile")', False),
+        ('(subpath "/usr")', '(prefix "/private/")', True),
+        ('(regex #"^/private/var/[^/]+/Documents")', '(subpath "/usr")', True),
+        ('(regex #"^/private/var/[^/]+/Documents")', '(subpath "/private/var/mobile")', False),
+        # What a regex may start with otherwise
+        ('(regex #"^/usr|^/private")', '(subpath "/private")', False),
+        ('(regex #"^/usr?")', '(subpath "/us")', False),
+        ('(regex #"/usr")', '(subpath "/private")', False),
+        ('(regex #"^/a\\(|/b")', '(subpath "/b")', False),
+        # A variable which is not given is anything
+        ('(subpath "${HOME}")', '(subpath "/usr")', False),
+        ('(subpath "${HOME}")', '(subpath "/usr")', False),
+    ],
+)
+def test_disjoint(first: str, second: str, expected: bool) -> None:
+    assert disjoint("path", first, second, {}) is expected
+    assert disjoint("path", second, first, {}) is expected
+
+
+def test_a_class_has_several_names() -> None:
+    first, second = '(iokit-registry-entry-class "IOService")', '(iokit-registry-entry-class "IOSurfaceRoot")'
+    assert not disjoint("iokit-registry-entry-class", first, second, {})
+    assert disjoint("global-name", '(global-name "a")', '(global-name "b")', {})
+
+
+def test_a_way_no_value_can_take_is_left_out() -> None:
+    b = Builder()
+    allow, deny = b.decision("allow"), b.decision("deny")
+    # The compiled graph may test another name after one matched
+    second = b.test("global-name", ['(global-name "com.apple.b")'], allow, b.decision("allow", "(with report)"))
+    under = b.test("global-name", ['(global-name-prefix "com.apple.")'], deny, allow)
+    b.profile("p", {"mach-lookup": b.test("global-name", ['(global-name "com.apple.a")'], second, under)})
+
+    result = Query(b.graph).check("p", "mach-lookup")
+    ways = {(o.decision, tuple(o.modifiers)): _ways(o) for o in result.outcomes}
+    assert ways == {
+        ("allow", ("(with report)",)): [
+            [('(global-name "com.apple.a")', True), ('(global-name "com.apple.b")', False)]
+        ],
+        ("deny", ()): [[('(global-name "com.apple.a")', False), ('(global-name-prefix "com.apple.")', True)]],
+        # Not through a name being both com.apple.a and com.apple.b
+        ("allow", ()): [[('(global-name "com.apple.a")', False), ('(global-name-prefix "com.apple.")', False)]],
+    }
+
+
+def test_contains() -> None:
+    assert contains("path", '(prefix "/private/var/")', '(regex #"^/private/var/mobile/[^/]+$")', {})
+    assert contains("path", '(subpath "/private/var")', '(literal "/private/var")', {})
+    assert not contains("path", '(subpath "/private/var")', '(prefix "/private/var")', {})
+    assert contains("path", '(subpath "${HOME}")', '(subpath "/h/a")', {"HOME": "/h"})
+    assert not contains("path", '(subpath "${HOME}")', '(subpath "/h/a")', {})
+    assert contains("global-name", '(global-name-prefix "com.apple.")', '(global-name "com.apple.a")', {})
+
+
+def test_a_compact_answer_leaves_out_what_its_other_tests_tell() -> None:
+    b = Builder()
+    allow, deny = b.decision("allow"), b.decision("deny")
+    documents = b.test("path", ['(regex #"^/private/var/mobile/[^/]+/Documents(/|$)")'], allow, deny)
+    var = b.test("path", ['(prefix "/private/var/")'], documents, deny)
+    inbox = b.test("path", ['(subpath "/private/var/mobile/a/Documents/Inbox")'], deny, var)
+    b.profile("p", {"file-write-data": b.test("path", ['(literal "/dev/null")'], allow, inbox)})
+
+    def allowed(compact: bool) -> list[list[tuple[str, bool]]]:
+        result = Query(b.graph, compact=compact).check("p", "file-write-data", "allow")
+        return [way for outcome in result.outcomes for way in _ways(outcome)]
+
+    assert allowed(True) == [
+        [('(literal "/dev/null")', True)],
+        [
+            ('(subpath "/private/var/mobile/a/Documents/Inbox")', False),
+            ('(regex #"^/private/var/mobile/[^/]+/Documents(/|$)")', True),
+        ],
+    ]
+    assert len(allowed(False)[1]) == 4
+
+
 def test_sandbox_is_asked_by_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     allow, deny = GraphNode(0, decision="allow"), GraphNode(1, decision="deny")
     lookup = GraphNode(2, "global-name", ['(global-name "com.apple.a")'], 0, 1)
@@ -293,3 +412,58 @@ def test_sandbox_is_asked_by_names(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         opened.check("mach-lookup", process="daemon")
     with pytest.raises(FileNotFoundError):
         Sandbox.open(tmp_path / "missing")
+    # Where it is allowed: the names it is allowed for
+    (result,) = opened.where("mach-lookup", profile="daemon", platform=False, of="global-name").values()
+    assert [(o.decision, _ways(o)) for o in result.outcomes] == [("allow", [[('(global-name "com.apple.a")', True)]])]
+    assert result.unsettled == []
+    with pytest.raises(ValueError, match="is what is asked about"):
+        opened.where("mach-lookup", {"global-name": "com.apple.a"}, profile="daemon", of="global-name")
+    with pytest.raises(ValueError, match="no extension"):
+        opened.check("mach-lookup", profile="daemon", no_extension=True, extensions=["x"])
+
+
+def test_ways_differing_by_a_test_which_must_match_are_merged() -> None:
+    a, b, c = (Condition("path", (f'(subpath "/{name}")',), True) for name in "abc")
+    not_c = Condition("path", c.arguments, False)
+    merged = merge([[a, c], [b, c], [a, not_c], [c]])
+    assert merged == [[Condition("path", (*a.arguments, *b.arguments), True), c], [a, not_c], [c]]
+    # Tests which must not match are not merged: either way is "not (a and b)", which no single test says
+    assert merge([[not_c, a], [Condition("path", b.arguments, False), a]]) == [
+        [not_c, a],
+        [Condition("path", b.arguments, False), a],
+    ]
+
+
+def test_a_lookup_has_one_kind_of_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    allow, deny = GraphNode(0, decision="allow"), GraphNode(1, decision="deny")
+    lookup = GraphNode(2, "global-name", ['(global-name "com.apple.a")'], 0, 1)
+    local = GraphNode(3, "local-name", ['(local-name "com.apple.b")'], 0, 2)
+    profile = GraphProfile("daemon", None, [], {"default": 1, "mach-lookup": 3})
+    graph = Graph([profile], {0: allow, 1: deny, 2: lookup, 3: local})
+    monkeypatch.setattr(sandbox, "load_graphs", lambda data, names: dict.fromkeys(names, graph))
+    monkeypatch.setattr(sandbox, "find_sandbox_data", lambda kernel: None)
+    kernel = tmp_path / "kernelcache"
+    kernel.write_bytes(b"\xcf\xfa\xed\xfe kernel")
+    opened = Sandbox.open(kernel)
+
+    assert sandbox.exclusive(["global-name"]) == ["local-name", "xpc-service-name"]
+    # A global name is no local name
+    (result,) = opened.check("mach-lookup", {"global-name": "com.apple.a"}, profile="daemon", platform=False).values()
+    assert result.verdict == "allow"
+    (result,) = opened.where("mach-lookup", profile="daemon", platform=False, of="global-name").values()
+    assert [_ways(o) for o in result.outcomes] == [[[('(global-name "com.apple.a")', True)]]]
+
+
+def test_a_compact_answer_leaves_out_the_arguments_another_test_rules_out() -> None:
+    graph = Graph([], {})
+    under = Condition("path", ('(subpath "${HOME}")',), True)
+    either = Condition("path", ('(subpath "/private/var/logs")', '(subpath "${HOME}/Library/Logs")'), True)
+    query = Query(graph, variables={"HOME": "/private/var/mobile"}, compact=True)
+    # /private/var/logs is not under the home: the other argument is the one which matches, and it tells the first
+    assert query._simplify([under, either]) == [Condition("path", ('(subpath "${HOME}/Library/Logs")',), True)]
+    # Nor has it to rule out a value which is not under the home
+    not_either = Condition("path", either.arguments, False)
+    assert query._simplify([under, not_either]) == [
+        under,
+        Condition("path", ('(subpath "${HOME}/Library/Logs")',), False),
+    ]

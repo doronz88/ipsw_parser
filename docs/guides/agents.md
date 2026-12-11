@@ -10,10 +10,14 @@ names its kernelcaches in its examples. It holds:
 
 - the layout of the tree: the system volume, the cryptexes, the split dyld shared cache, `Firmware/`, and
   the directory of each kernelcache;
-- the commands which answer what a process may do (`sb check`, `sb who-can`, `sb list`, `sb ops`, `sb dec`,
-  `sb graph`, `sb export`), ready to paste;
-- how to read an answer: what `conditional` means, that conditions are to be reported and not guessed, what
-  `delegate` and the `;; implicit:` comments are, and what the `certainty` of `processes.json` says;
+- the commands which answer the common questions (which profile a process runs under, may it look up a
+  service or write a file, which services or paths it may, which profiles allow something), ready to paste,
+  with `sb list`, `sb ops`, `sb dec`, `sb graph` and `sb export`;
+- what to give a query: values, `--release`, `--ordinary-file`, `--process`, `--as-third-party-app`, the
+  variables of the patterns;
+- how to read an answer: what `conditional` and `unsettled` mean, that conditions are to be reported and not
+  guessed, what `delegate` and the `;; implicit:` comments are, and what the `certainty` of `processes.json`
+  says;
 - the schema of the SQLite database of `sb export`.
 
 Its first instruction is not to read the `.sb` files to answer such a question: some are megabytes long, and
