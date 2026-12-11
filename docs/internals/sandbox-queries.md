@@ -72,7 +72,7 @@ value out. Giving the variables is what turns most file answers into a verdict:
 ```console
 $ ipsw-parser sb check EXTRACTED file-read-data path=/private/var/mobile/Library/SMS/sms.db \
       vnode-type=REGULAR-FILE --process Diagnostics --no-extension --no-platform \
-      --var HOME=/private/var/mobile/Containers/Data/Application/X \
+      --var HOME=/private/var/mobile \
       --var FRONT_USER_HOME=/private/var/mobile --var ANY_USER_HOME=/private/var/mobile \
       --var PROCESS_TEMP_DIR=/private/var/mobile/Containers/Data/Application/X/tmp
 builtin profile container, file-read-data: deny
@@ -83,6 +83,29 @@ Applications/Diagnostics.app/Diagnostics: profile container (platform-rule), pro
 
 Without the four `--var`, the same query is `conditional`, on tests such as
 `(subpath "${FRONT_USER_HOME}/Library/Carrier Bundles/Overlay")`.
+
+These are not the environment variables of the process. They are filled in by the kernel when a rule is
+evaluated, and a process cannot change them by setting `HOME` in its environment. What they are for a
+process has to be inferred from the profiles:
+
+- `${HOME}` is the home of the user the process runs as, not the container of an app. `container` uses
+  `${HOME}/Library/SMS`, `${HOME}/Library/Mail` and `${HOME}/Library/Preferences/com.apple.springboard.plist`,
+  which are the mobile user's, and never uses `${HOME}/Documents` or `${HOME}/tmp`. The app's own container
+  is matched by explicit regexes, under the `com.apple.sandbox.container` extension. So for an app,
+  `${HOME}` is `/private/var/mobile`, as `--as-third-party-app` sets it. (The `HOME` *environment variable*
+  of an app is its container: a different thing.)
+- With `--process`, `${HOME}` is the home of the `UserName` in the executable's launchd plist
+  (`System/Library/xpc/launchd.plist`, or `System/Library/LaunchDaemons/*.plist`), looked up in the
+  extraction's `private/etc/passwd`. A plist without `UserName`, or one whose user depends on a feature
+  flag, leaves `${HOME}` unsettled. That launchd then runs the job as root is likely, but it is not
+  documented, so it is not assumed. `--var HOME=...` wins.
+- `${FRONT_USER_HOME}` is the home of the foreground user, and `${ANY_USER_HOME}` the home of any user. On an
+  iPhone the user is `mobile`, so both are `/private/var/mobile`. They are not filled in by
+  `--process`.
+- `${PROCESS_TEMP_DIR}` and `${ANY_UUID}` are not known from the files.
+- How the kernel obtains these values was not read from the kernel. What is visible from user space is
+  that `libsystem_sandbox.dylib` exports `sandbox_spawnattrs_setcontainer()`, and that launchd knows a
+  `SandboxContainer` key: a spawner can hand a container to the sandbox.
 
 ### An assumption: `--assume`, `--assume-not`
 
@@ -96,11 +119,12 @@ For a test no value decides, say what its argument is, by its SBPL source as an 
 ### A whole filter: `--without`, `--no-extension`, `--no-entitlement`
 
 `--without FILTER` says that no test of the filters whose name starts with `FILTER` matches: the operation has
-no such thing. A lookup of a global name has no local name and no XPC service name, so:
+no such thing. A lookup is of a global name, a local name or an XPC service name, never two of them. So giving
+one of these three (or asking `where --of` one) leaves the other two out without `--without`:
 
 ```console
 $ ipsw-parser sb check EXTRACTED mach-lookup global-name=com.apple.no.such --profile backboardd \
-      --no-platform --no-extension --without local-name --without xpc-service-name
+      --no-platform --no-extension
 builtin profile backboardd, mach-lookup: conditional
   allow  [decided by baseline]
     - (profile-flag "autobox-client-telemetry")
@@ -113,8 +137,20 @@ matches when it names one of them and does not otherwise. An `extension-class` t
 them is of its class, and is left undecided when one is, which extension it is tested on not being known.
 
 `--no-extension` is `--without extension` (the process holds no sandbox extension), and `--no-entitlement` says
-that it has none of the entitlements which are tested. Without these three options, the same query lists a
+that it has none of the entitlements which are tested. Without these options, the same query lists a
 dozen ways, most of them through an extension the process might hold.
+
+Two presets settle groups of tests at once. Each one gives the options below, and what the query gives
+otherwise wins:
+
+- `--release` gives `--assume-not` for the `system-attribute`s of a device that is not sold as such:
+  `internal-build`, `carrier-build`, `vendor-build`, `factory-build`, `developer-mode`, `virtual-device`,
+  `security-research-device`, `security-research-device-extended-research-mode`, `private-cloud-os`,
+  `darwin-os`, `restore-os`, `recovery-os`. Developer mode is a setting a user can turn on: give
+  `--assume '(system-attribute developer-mode)'` to ask about a device that has it on.
+- `--ordinary-file` gives `--without storage-class --without file-attribute --without device-conforms-to`:
+  the file has no storage class (the platform profile tests about 60 of them), is neither `sip-protected`
+  nor `datavault`, and is not a device node.
 
 ### Entitlements: `--process`
 
@@ -204,7 +240,15 @@ past the rules before. `--compact` leaves out:
 - a test which must not match, when one which must match rules out that it does: `not (literal "/dev/null")`
   next to `(subpath "/private/var")`;
 - a test which must match, when another which must match tells that it does: `(prefix "/private/var/")` next
-  to `(regex #"^/private/var/mobile/...")`.
+  to `(regex #"^/private/var/mobile/...")`;
+- an argument of a test, when no value of another test which must match can match it: of
+  `(subpath "/private/var/logs/x")` or `(subpath "${HOME}/Library/Logs")` next to `(subpath "${HOME}")`, only
+  the second can be the one which matches, or the one which has to be ruled out.
+
+Then the ways which differ by a single test, which must match in both, are merged into one way whose test
+has the arguments of both: `(a) and (c)` with `(b) and (c)` becomes `(a) or (b)` and `(c)`. A test which
+must not match is not merged: `not (a) and (c)` with `not (b) and (c)` is `not (a and b)` and `(c)`, which no
+single test says.
 
 Two patterns are told apart by their literal start: a literal, prefix or subpath text, or the characters of a
 regex up to its first special one (none when the regex is not anchored, or has an alternative at its top).
